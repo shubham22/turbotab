@@ -1,0 +1,236 @@
+/// Which hosts the browser may reach. Chrome's own resolver enforces the rules, so they cover
+/// page loads, redirects, scripts, fetches and WebSockets alike.
+namespace turbotab
+
+/// Address patterns for this machine, private networks and cloud metadata services.
+const PRIVATE_HOST_PATTERNS: str = "localhost|localhost.|*.localhost|*.localhost.|127.*|0.*|10.*|192.168.*|169.254.*|172.16.*|172.17.*|172.18.*|172.19.*|172.20.*|172.21.*|172.22.*|172.23.*|172.24.*|172.25.*|172.26.*|172.27.*|172.28.*|172.29.*|172.30.*|172.31.*|[::*|[fc*|[fd*|[fe8*|[fe9*|[fea*|[feb*|::*|fc??:*|fd??:*|fe8?:*|fe9?:*|fea?:*|feb?:*|[64:ff9b:*|[2002:*|*.internal|*.internal.|*.local|*.local."
+
+/// Second numbers of 100.64.0.0/10, which carriers and VPNs such as Tailscale use privately.
+const SHARED_NETWORK_FIRST: u64 = 64
+const SHARED_NETWORK_LAST: u64 = 127
+
+/// The hosts this browser session may reach.
+pub struct NetworkReachPolicy {
+    /// When not empty, only these hosts resolve. `*.example.com` covers subdomains.
+    pub only_hosts: Vec<str>
+    /// Private hosts that may be reached although private addresses are blocked by default.
+    pub private_hosts: Vec<str>
+}
+
+/// Names that only Chrome itself asks for, to send Google something about a page, a password or this
+/// computer. `.invalid` stands for the servers that TurboTab's flags replace.
+const CHROME_REPORTING_RULES: str = " , MAP *.invalid ~NOTFOUND , MAP safebrowsing.google.com ~NOTFOUND , MAP safebrowsing.googleapis.com ~NOTFOUND , MAP sb-ssl.google.com ~NOTFOUND , MAP passwordsleakcheck-pa.googleapis.com ~NOTFOUND , MAP content-autofill.googleapis.com ~NOTFOUND , MAP optimizationguide-pa.googleapis.com ~NOTFOUND , MAP android.clients.google.com ~NOTFOUND , MAP mtalk.google.com ~NOTFOUND"
+
+/// The value for Chrome's `--host-resolver-rules` flag that enforces the policy.
+pub fn NetworkReachPolicy.host_resolver_rules(p: NetworkReachPolicy) -> str {
+    let rules = ""
+    if !p.only_hosts.is_empty() {
+        rules.push("MAP * ~NOTFOUND")
+        for host in p.only_hosts {
+            rules.push(" , EXCLUDE ${without_brackets(host)}")
+        }
+        return rules
+    }
+    for pattern in private_host_patterns() {
+        if !rules.is_empty() {
+            rules.push(" , ")
+        }
+        rules.push("MAP $pattern ~NOTFOUND")
+    }
+    rules.push(CHROME_REPORTING_RULES)
+    for host in p.private_hosts {
+        rules.push(" , EXCLUDE ${without_brackets(host)}")
+    }
+    rules
+}
+
+/// Whether the policy lets the browser reach `host`, given as Chrome writes it.
+pub fn NetworkReachPolicy.allows_host(p: NetworkReachPolicy, host: str) -> bool {
+    if !p.only_hosts.is_empty() {
+        return p.only_hosts.any({ pattern => host_matches_pattern(without_brackets(host), without_brackets(pattern)) })
+    }
+    !is_private_host(host) || p.private_hosts.any({ pattern => host_matches_pattern(without_brackets(host), without_brackets(pattern)) })
+}
+
+/// Whether the operator named `host` itself, which also permits it to have a private address.
+pub fn NetworkReachPolicy.names_host(p: NetworkReachPolicy, host: str) -> bool {
+    p.only_hosts.any({ pattern => host_matches_pattern(without_brackets(host), without_brackets(pattern)) }) || p.private_hosts.any({ pattern => host_matches_pattern(without_brackets(host), without_brackets(pattern)) })
+}
+
+/// Checks the address a model asked to open and adds `https://` when it has no scheme.
+/// Only web pages may be opened, never `file:`, `chrome:`, `javascript:` or `data:`.
+pub fn NetworkReachPolicy.checked_page_url(p: NetworkReachPolicy, asked: str) -> str fails { BrowserError } {
+    let url = asked.trim()
+    let lower = url.ascii_lower_str()
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        let colon = (try url.find(":")).ok()
+        let dot = (try url.find(".")).ok()
+        let bare_host = match colon {
+            .None => true,
+            .Some(c) => match dot { .Some(d) => d < c, .None => lower.starts_with("localhost:") },
+        }
+        if !bare_host || url.is_empty() {
+            fail BrowserError { kind: .Refused, message: "Only http and https pages can be opened" }
+        }
+        url = "https://$url"
+    }
+    let host = url_host(url)
+    if !p.allows_host(host) {
+        fail BrowserError { kind: .Refused, message: p.refusal_reason(host) }
+    }
+    url
+}
+
+/// Explains to the model and the operator why `host` is out of reach.
+pub fn NetworkReachPolicy.refusal_reason(p: NetworkReachPolicy, host: str) -> str {
+    if p.only_hosts.is_empty() {
+        "Blocked by TurboTab. $host is a private address. The operator can allow it with --allow-private $host"
+    } else {
+        "Blocked by TurboTab. $host is not in the --only list"
+    }
+}
+
+/// The host part of a web address, lower case, without credentials or port.
+pub fn url_host(url: str) -> str {
+    let start = match (try url.find("://")).ok() { .Some(at) => at + 3, .None => 0 }
+    let end = std.text.find_byte_from(url, start, { b => b == '/' || b == '?' || b == '#' || b == '\\' }) ?? url.len()
+    let authority: str = url[start..end].clone()
+    if (try authority.rfind("@")).ok() is .Some(at) {
+        authority = authority[at + 1..].clone()
+    }
+    let host_end = if authority.starts_with("[") {
+        ((try authority.find("]")).ok() ?? (authority.len() - 1)) + 1
+    } else {
+        (try authority.rfind(":")).ok() ?? authority.len()
+    }
+    let host: str = authority[0..host_end].clone()
+    host.ascii_lower_str()
+}
+
+/// Whether an IP address or host name belongs to this machine, a private network or cloud metadata.
+pub fn is_private_host(host: str) -> bool {
+    let decisive = embedded_ipv4_address(without_brackets(host)) ?? host.clone()
+    private_host_patterns().any({ pattern => host_matches_pattern(decisive, pattern) })
+}
+
+/// An IPv6 address without the brackets that web addresses need. Chrome's EXCLUDE rules only match this form.
+priv fn without_brackets(host: str) -> str {
+    host.replace("[", "").replace("]", "")
+}
+
+/// The IPv4 address inside a NAT64 or 6to4 address, as Chrome reports it for a connection. Networks
+/// without IPv4 reach every IPv4 site this way, so the address inside decides.
+priv fn embedded_ipv4_address(address: str) -> Option<str> {
+    let groups = address.split(":")
+    if address.starts_with("2002:") && groups.len() >= 3 {
+        return dotted_ipv4(groups[1], groups[2])
+    }
+    if address.starts_with("64:ff9b::") {
+        let last = groups[groups.len() - 1].clone()
+        return if last.contains(".") { .Some(last) } else { dotted_ipv4(groups[groups.len() - 2], last) }
+    }
+    .None
+}
+
+/// Two groups of an IPv6 address written as an IPv4 address.
+priv fn dotted_ipv4(high: str, low: str) -> Option<str> {
+    if high.len() > 4 || low.len() > 4 {
+        return .None
+    }
+    let bytes = std.text.from_hex("${"0".repeat(4 - high.len())}$high${"0".repeat(4 - low.len())}$low") catch { std.Malformed { .. } => return .None }
+    .Some("${bytes[0]}.${bytes[1]}.${bytes[2]}.${bytes[3]}")
+}
+
+priv fn private_host_patterns() -> Vec<str> {
+    let patterns: Vec<str> = PRIVATE_HOST_PATTERNS.split("|").map({ p => p.clone() })
+    for n in SHARED_NETWORK_FIRST..SHARED_NETWORK_LAST + 1 {
+        patterns.push("100.$n.*")
+    }
+    patterns
+}
+
+/// Whether a host pattern given on the command line is safe to place in a Chrome flag.
+pub fn is_valid_host_pattern(pattern: str) -> bool {
+    !pattern.is_empty() && pattern != "*" && pattern.find_byte_from(0, { b =>
+        !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '.' || b == '-' || b == '*' || b == ':' || b == '[' || b == ']')
+    }) is .None
+}
+
+/// Whether every host that `narrow` matches is also matched by `wide`. Both may hold `*`.
+pub fn host_pattern_covers(wide: str, narrow: str) -> bool {
+    // A `*` in `narrow` is an ordinary character here, which only a `*` in `wide` can match.
+    host_matches_pattern(without_brackets(narrow), without_brackets(wide))
+}
+
+/// Glob match with `*` for any run of characters and `?` for exactly one, as Chrome does it.
+priv fn host_matches_pattern(host: str, pattern: str) -> bool {
+    let h: u64 = 0
+    let p: u64 = 0
+    let star: Option<u64> = .None
+    let retry: u64 = 0
+    while h < host.len() {
+        if p < pattern.len() && pattern.byte(p) == '*' {
+            star = .Some(p)
+            retry = h
+            p += 1
+        } else if p < pattern.len() && (pattern.byte(p) == '?' || pattern.byte(p) == host.byte(h)) {
+            h += 1
+            p += 1
+        } else if star is .Some(s) {
+            retry += 1
+            h = retry
+            p = s + 1
+        } else {
+            return false
+        }
+    }
+    while p < pattern.len() && pattern.byte(p) == '*' {
+        p += 1
+    }
+    p == pattern.len()
+}
+
+test "private addresses are recognised in every form Chrome writes" {
+    for host in ["[64:ff9b:1::7f00:1]", "[2002:c0a8:101::1]", "[64:ff9b::7f00:1]", "64:ff9b::7f00:1", "64:ff9b::10.0.0.1", "2002:c0a8:101::1", "localhost", "app.localhost", "127.0.0.1", "10.1.2.3", "172.16.0.1", "172.31.255.255", "192.168.1.1", "169.254.169.254", "0.0.0.0", "[::1]", "[::ffff:7f00:1]", "[fd00::1]", "[fe80::1]", "::1", "metadata.google.internal", "printer.local", "localhost.", "db.internal.", "100.64.0.1", "100.100.100.200", "100.127.255.255"] {
+        assert is_private_host(host)
+    }
+    for host in ["[64:ff9b::808:808]", "[2002:808:808::1]", "64:ff9b::808:808", "2002:808:808::1", "example.com", "172.32.0.1", "172.15.0.1", "11.0.0.1", "8.8.8.8", "100.63.0.1", "100.128.0.1", "localhost.example.com", "fc-dev.example.com", "[2606:4700::1111]"] {
+        assert !is_private_host(host)
+    }
+}
+
+test "the host is read past credentials, ports and odd separators" {
+    assert url_host("https://Example.COM:8443/a?b") == "example.com"
+    assert url_host("http://good.com@127.0.0.1/") == "127.0.0.1"
+    assert url_host("http://127.0.0.1\\@good.com/") == "127.0.0.1"
+    assert url_host("http://[::1]:9000/x") == "[::1]"
+}
+
+test "only web addresses can be opened" {
+    let policy = NetworkReachPolicy { only_hosts: [], private_hosts: [] }
+    assert policy.checked_page_url("example.com/a")? == "https://example.com/a"
+    assert policy.checked_page_url("example.com:8443")? == "https://example.com:8443"
+    for bad in ["file:///etc/passwd", "chrome://settings", "javascript:alert(1)", "data:text/html,x", "view-source:https://a.com", "http://127.0.0.1:9000", "http://169.254.169.254/latest", "localhost:3000", ""] {
+        assert (try policy.checked_page_url(bad)) is .Err(_)
+    }
+}
+
+test "an only list blocks everything else and may name private hosts" {
+    let policy = NetworkReachPolicy { only_hosts: ["shop.example", "*.shop.example", "127.0.0.1"], private_hosts: [] }
+    assert policy.allows_host("shop.example") && policy.allows_host("cdn.shop.example") && policy.allows_host("127.0.0.1")
+    assert !policy.allows_host("evil.example") && !policy.allows_host("shop.example.evil.com")
+    assert policy.host_resolver_rules() == "MAP * ~NOTFOUND , EXCLUDE shop.example , EXCLUDE *.shop.example , EXCLUDE 127.0.0.1"
+}
+
+test "an IPv6 address may be allowed with or without brackets" {
+    for allowed in ["[::1]", "::1"] {
+        let policy = NetworkReachPolicy { only_hosts: [], private_hosts: [allowed.clone()] }
+        assert policy.allows_host("[::1]") && policy.names_host("[::1]") && !policy.allows_host("[fd00::1]")
+        assert policy.host_resolver_rules().ends_with(" , EXCLUDE ::1")
+    }
+}
+
+test "host patterns cannot smuggle extra Chrome rules" {
+    assert is_valid_host_pattern("*.example.com") && is_valid_host_pattern("127.0.0.1")
+    assert !is_valid_host_pattern("a.com , EXCLUDE *") && !is_valid_host_pattern("*") && !is_valid_host_pattern("")
+}

@@ -1,0 +1,354 @@
+/// A folder that keeps a person's logins between runs, together with the only hosts they may be used on,
+/// so that neither a page nor a misled model can take a login to the open web.
+namespace turbotab
+
+/// Holds the allowed hosts and every cookie. Only a folder with this file is a saved login.
+const SAVED_LOGIN_FILE_NAME: str = "turbotab-login.json"
+
+/// Locked while a browser uses the folder, because two would damage it.
+const SAVED_LOGIN_LOCK_NAME: str = "turbotab.lock"
+
+/// Links that Chrome keeps while it uses a profile. The first one leads to `HOSTNAME-PROCESS`.
+const CHROME_LOCK_NAMES: str = "SingletonLock|SingletonCookie|SingletonSocket"
+
+/// Chrome's own cookie file inside its profile, and the log that some versions write first.
+const CHROME_COOKIE_FILE_NAMES: str = "Default/Cookies|Default/Cookies-wal|Default/Network/Cookies|Default/Network/Cookies-wal"
+
+/// How long a Chrome whose TurboTab was killed gets to write its files and end, in nanoseconds.
+const CHROME_EXIT_WAIT_NS: u64 = 5_000_000_000
+
+/// An opened folder with saved logins. Must be closed, so that another TurboTab can use it.
+pub linear struct SavedLogin {
+    /// Absolute path of the folder.
+    priv folder: str
+    priv lock: std.os.Fd
+    priv content: SavedLoginContent
+    /// Whether TurboTab saved the cookies after Chrome last wrote its own. Chrome writes up to 30 seconds late,
+    /// so a Chrome that was killed together with TurboTab left older ones.
+    priv is_newer_than_chrome: bool
+    /// The hosts that this run may reach. They are the allowed ones or fewer.
+    pub hosts_of_this_run: Vec<str>
+}
+
+/// How to give Chrome the newest cookies of a login.
+pub struct CookieRepair {
+    /// Whether Chrome's own cookies are old and have to go first.
+    pub clear_first: bool
+    /// Each cookie as JSON that `Storage.setCookies` takes.
+    pub cookies_to_set: Vec<str>
+}
+
+/// What the file of a saved login says.
+priv struct SavedLoginContent {
+    /// The hosts that the person allowed when they signed in.
+    allowed_hosts: Vec<str>
+    /// A raw JSON array of cookies in the form that Chrome gives them.
+    cookies: str
+}
+
+/// Opens a saved login. `asked_hosts` can only narrow the hosts it may reach. Only the sign-in command
+/// (`is_sign_in`) makes a folder and sets its hosts.
+pub fn SavedLogin.open(folder: str, asked_hosts: Vec<str>, is_sign_in: bool) -> SavedLogin needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { BrowserError } {
+    if is_sign_in {
+        prepare_login_folder(folder, asked_hosts)?
+    }
+    let path = std.sys.Fs.resolve(folder) catch { _ => fail no_saved_login_error(folder) }
+    if !(std.sys.Fs.exists("$path/$SAVED_LOGIN_FILE_NAME") ?? false) {
+        fail no_saved_login_error(folder)
+    }
+    let mode = std.sys.Fs.stat(path)?.mode catch { e => fail login_folder_error(folder, "$e") }
+    if mode & 0o077 != 0 {
+        fail saved_login_error("Other users of this computer can open the saved login $folder. Close it to them with chmod 700")
+    }
+    let lock = std.sys.Fs.open("$path/$SAVED_LOGIN_LOCK_NAME", .ReadWriteCreate) catch { e => fail login_folder_error(folder, "$e") }
+    let content = try {
+        std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch { _ => fail saved_login_error("Another TurboTab is using the saved login $folder. Stop that one, or sign in to a second folder") }
+        let content = read_login_file(path)?
+        if is_sign_in && !asked_hosts.is_empty() {
+            content.allowed_hosts = asked_hosts.clone()
+        }
+        check_hosts_are_allowed(content.allowed_hosts, asked_hosts)?
+        await_previous_chrome("$path/chrome")
+        content
+    }
+    match move content {
+        .Ok(content) => {
+            let hosts_of_this_run = if asked_hosts.is_empty() { content.allowed_hosts.clone() } else { asked_hosts.clone() }
+            let is_newer_than_chrome = is_saved_after_chrome(path)
+            SavedLogin { folder: path, lock: move lock, content: move content, is_newer_than_chrome, hosts_of_this_run }
+        },
+        .Err(e) => {
+            let _ = (try std.sys.Fs.close(move lock)).ok()
+            fail e
+        },
+    }
+}
+
+/// Chrome's own profile inside the folder. It is made at the first use.
+pub fn SavedLogin.chrome_profile_dir(l: SavedLogin) -> str needs { std.sys.Fs } fails { BrowserError } {
+    let dir = "${l.folder}/chrome"
+    if !(std.sys.Fs.exists(dir) ?? false) {
+        create_chrome_profile_dir(dir)?
+    }
+    dir
+}
+
+/// Replaces the saved cookies with `cookies`, a raw JSON array. The old file stays whole until the new one is.
+pub fn SavedLogin.save_cookies(l: SavedLogin, cookies: str) needs { std.sys.Fs } fails { BrowserError } {
+    write_login_file(l.folder, SavedLoginContent { allowed_hosts: l.content.allowed_hosts.clone(), cookies: cookies.clone() })?
+}
+
+/// What Chrome needs so that it has the newest cookies of the login. `present` are the ones it has now.
+pub fn SavedLogin.cookie_repair(l: SavedLogin, present: str) -> CookieRepair fails { BrowserError } {
+    plan_cookie_repair(l.content.cookies, present, l.is_newer_than_chrome) catch { _ => fail damaged_login_error(l.folder) }
+}
+
+/// Lets another TurboTab use the folder. Chrome must have ended before.
+pub fn SavedLogin.close(move l: SavedLogin) needs { std.sys.Fs } {
+    let SavedLogin { lock, .. } = move l
+    let _ = (try std.sys.Fs.close(move lock)).ok()
+}
+
+/// Makes the folder of a new saved login, readable by this user only. One that already is a saved login stays as it is.
+priv fn prepare_login_folder(folder: str, asked_hosts: Vec<str>) needs { std.sys.Fs } fails { BrowserError } {
+    for host in asked_hosts {
+        if !is_login_host_pattern(host) {
+            fail saved_login_error("--only $host is too wide for a saved login. Name each host, or write *.example.com for all hosts under a name")
+        }
+    }
+    if std.sys.Fs.exists("$folder/$SAVED_LOGIN_FILE_NAME") ?? false {
+        return
+    }
+    if asked_hosts.is_empty() {
+        fail saved_login_error("A new saved login needs the hosts that it may be used on, for example --only example.com")
+    }
+    if std.sys.Fs.exists(folder) ?? false {
+        let entries = std.sys.Fs.list(folder) catch { e => fail login_folder_error(folder, "$e") }
+        if !entries.is_empty() {
+            fail saved_login_error("$folder has other files in it. Name a new folder for the saved login")
+        }
+    } else {
+        std.sys.Fs.create_dir_mode(folder, 0o700) catch { e => fail login_folder_error(folder, "$e") }
+    }
+    write_login_file(folder, SavedLoginContent { allowed_hosts: asked_hosts.clone(), cookies: "[]" })?
+}
+
+/// Fails unless every host that was asked for lies within the allowed ones.
+priv fn check_hosts_are_allowed(allowed_hosts: Vec<str>, asked_hosts: Vec<str>) fails { BrowserError } {
+    for asked in asked_hosts {
+        if !allowed_hosts.any({ allowed => host_pattern_covers(allowed, asked) }) {
+            fail saved_login_error("The saved login may only be used on ${std.text.join(allowed_hosts, ", ")}, not on $asked. Only turbotab login can change that")
+        }
+    }
+}
+
+/// Whether a pattern is narrow enough for a login. `*.com` and `*shop.example` would let other people's sites in.
+priv fn is_login_host_pattern(pattern: str) -> bool {
+    if !pattern.contains("*") {
+        return true
+    }
+    if !pattern.starts_with("*.") {
+        return false
+    }
+    let name: str = pattern[2..].clone()
+    !name.contains("*") && name.contains(".") && !name.starts_with(".") && !name.ends_with(".")
+}
+
+/// Whether TurboTab saved the cookies after Chrome last wrote to its own cookie file.
+priv fn is_saved_after_chrome(folder: str) -> bool needs { std.sys.Fs } {
+    let Option.Some(saved) = (try std.sys.Fs.stat("$folder/$SAVED_LOGIN_FILE_NAME")).ok() else {
+        return false
+    }
+    for name in CHROME_COOKIE_FILE_NAMES.split("|") {
+        if (try std.sys.Fs.stat("$folder/chrome/$name")).ok() is .Some(chrome) && chrome.modified.ns >= saved.modified.ns {
+            return false
+        }
+    }
+    true
+}
+
+/// Waits until a Chrome whose TurboTab was killed has ended. A lock of a Chrome that is gone, or that ran on another
+/// computer or in another container, is removed, because it would keep the next one from starting.
+priv fn await_previous_chrome(chrome_dir: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let deadline = std.sys.Clock.now() + CHROME_EXIT_WAIT_NS
+    while std.sys.Clock.now() < deadline {
+        let Option.Some(owner) = (try std.sys.Fs.read_link("$chrome_dir/SingletonLock")).ok() else {
+            return
+        }
+        let host_end = (try owner.rfind("-")).ok() ?? owner.len()
+        let owner_host: str = owner[0..host_end].clone()
+        let own_host = (try std.sys.Env.hostname()).ok() ?? owner_host.clone()
+        let process = if host_end < owner.len() { (try std.text.parse_u64(owner[host_end + 1..])).ok() ?? 0 } else { 0 }
+        // Signal 0 reaches a process without doing anything to it.
+        let is_running = process > 0 && (try std.sys.Process.kill(process, 0)) is .Ok(_)
+        if owner_host != own_host || !is_running {
+            for name in CHROME_LOCK_NAMES.split("|") {
+                let _ = (try std.sys.Fs.remove("$chrome_dir/$name")).ok()
+            }
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+priv fn read_login_file(folder: str) -> SavedLoginContent needs { std.sys.Fs } fails { BrowserError } {
+    try {
+        let text = std.sys.Fs.read_text("$folder/$SAVED_LOGIN_FILE_NAME")?
+        let content = parse_login_file(text)?
+        if content.allowed_hosts.is_empty() || !content.allowed_hosts.all({ host => is_valid_host_pattern(host) && is_login_host_pattern(host) }) {
+            fail damaged_login_error(folder)
+        }
+        content
+    } catch {
+        BrowserError { kind, message } => fail BrowserError { kind, message },
+        _ => fail damaged_login_error(folder),
+    }
+}
+
+priv fn parse_login_file(text: str) -> SavedLoginContent fails { std.json.Bad, std.Malformed } {
+    let root = std.json.Cursor.new(text)
+    let hosts: Vec<str> = []
+    let list = root.field("allowed_hosts")?
+    while list.next_elem()? is .Some(host) {
+        hosts.push(host.as_str()?)
+    }
+    SavedLoginContent { allowed_hosts: hosts, cookies: std.bytes.to_str(root.field("cookies")?.raw()?)? }
+}
+
+priv fn write_login_file(folder: str, content: SavedLoginContent) needs { std.sys.Fs } fails { BrowserError } {
+    let hosts = std.text.join(content.allowed_hosts.map({ host => json_string_literal(host) }), ",")
+    let text = "{\"allowed_hosts\":[$hosts],\"cookies\":${content.cookies}}\n"
+    try {
+        let file = std.sys.AtomicFile.create("$folder/$SAVED_LOGIN_FILE_NAME", 0o600)?
+        file.write_all(text) catch {
+            e => {
+                file.abort()
+                fail e
+            }
+        }
+        file.commit()?
+    } catch {
+        e => fail login_folder_error(folder, "$e")
+    }
+}
+
+/// Chrome drops session cookies when it ends, and it cannot read cookies that Chrome on another system wrote,
+/// so the saved ones that are missing are set again. Chrome's other cookies stay when they are newer than the
+/// saved ones. When they are older and differ, all of them are replaced.
+priv fn plan_cookie_repair(saved: str, present: str, is_newer_than_chrome: bool) -> CookieRepair fails { std.json.Bad, std.Malformed } {
+    let saved_values: Vec<str> = []
+    let every_cookie: Vec<str> = []
+    let all = std.json.Cursor.new(saved)
+    while all.next_elem()? is .Some(cookie) {
+        saved_values.push("${cookie_identity(cookie)?}\n${cookie.str_or("value", "")?}")
+        every_cookie.push(settable_cookie(cookie)?)
+    }
+    let known: Vec<str> = []
+    let there = std.json.Cursor.new(present)
+    while there.next_elem()? is .Some(cookie) {
+        let identity = cookie_identity(cookie)?
+        if is_newer_than_chrome && !saved_values.contains("$identity\n${cookie.str_or("value", "")?}") {
+            return CookieRepair { clear_first: true, cookies_to_set: every_cookie }
+        }
+        known.push(identity)
+    }
+    let missing: Vec<str> = []
+    let again = std.json.Cursor.new(saved)
+    while again.next_elem()? is .Some(cookie) {
+        if !known.contains(cookie_identity(cookie)?) {
+            missing.push(settable_cookie(cookie)?)
+        }
+    }
+    CookieRepair { clear_first: false, cookies_to_set: missing }
+}
+
+/// What makes a cookie the same one, whatever its value is.
+priv fn cookie_identity(cookie: std.json.Cursor) -> str fails { std.json.Bad, std.Malformed } {
+    let partition = match cookie.opt_field("partitionKey")? { .Some(key) => std.bytes.to_str(key.raw()?)?, .None => "" }
+    "${cookie.str_or("name", "")?}\n${cookie.str_or("domain", "")?}\n${cookie.str_or("path", "")?}\n$partition"
+}
+
+/// A cookie from `Storage.getCookies` as `Storage.setCookies` wants it. A cookie of one host alone has a
+/// domain without a dot, and it stays that way only when its address is given instead of the domain.
+priv fn settable_cookie(cookie: std.json.Cursor) -> str fails { std.json.Bad, std.Malformed } {
+    let domain = cookie.str_or("domain", "")?
+    let is_for_subdomains = domain.starts_with(".")
+    let host: str = if is_for_subdomains { domain[1..].clone() } else { domain.clone() }
+    let scheme = if cookie.str_or("sourceScheme", "")? == "NonSecure" { "http" } else { "https" }
+    let out = "{\"url\":${json_string_literal("$scheme://$host/")}"
+    for field in ["name", "value", "path", "domain", "secure", "httpOnly", "sameSite", "priority", "expires", "partitionKey"] {
+        if field == "domain" && !is_for_subdomains || field == "expires" && cookie.bool_or("session", false)? {
+            continue
+        }
+        if cookie.opt_field(field)? is .Some(value) {
+            out.push(",\"$field\":${std.bytes.to_str(value.raw()?)?}")
+        }
+    }
+    out.push("}")
+    out
+}
+
+priv fn saved_login_error(message: str) -> BrowserError {
+    BrowserError { kind: .Refused, message: message.clone() }
+}
+
+priv fn no_saved_login_error(folder: str) -> BrowserError {
+    saved_login_error("There is no saved login in $folder. Make one with turbotab login URL --profile $folder --only HOST")
+}
+
+priv fn damaged_login_error(folder: str) -> BrowserError {
+    saved_login_error("The saved login in $folder is damaged. Delete the folder and sign in again")
+}
+
+priv fn login_folder_error(folder: str, reason: str) -> BrowserError {
+    saved_login_error("TurboTab could not use the folder $folder for a saved login: $reason")
+}
+
+test "a login is kept to named hosts and the hosts under a name" {
+    for good in ["example.com", "*.example.com", "localhost", "127.0.0.1", "*.app.example.co.uk"] {
+        assert is_login_host_pattern(good)
+    }
+    for wide in ["*.com", "*example.com", "*.*.com", "app.*", "192.168.*", "*..com", "*.com."] {
+        assert !is_login_host_pattern(wide)
+    }
+}
+
+test "a run may use fewer hosts than the login, never others" {
+    let allowed: Vec<str> = ["example.com", "*.example.com"]
+    for fewer in ["example.com", "app.example.com", "*.example.com", "*.app.example.com"] {
+        assert (try check_hosts_are_allowed(allowed, [fewer.clone()])) is .Ok(_)
+    }
+    for other in ["evil.com", "example.com.evil.com", "notexample.com", "*.com"] {
+        assert (try check_hosts_are_allowed(allowed, ["example.com", other.clone()])) is .Err(_)
+    }
+}
+
+test "only lost cookies are restored, as the same kind of cookie" {
+    let saved = r#"[{"name":"sess","value":"a\"b","domain":"app.example","path":"/","expires":-1,"size":5,"httpOnly":true,"secure":true,"session":true,"sameSite":"Lax","sourceScheme":"Secure"},{"name":"all","value":"2","domain":".example.com","path":"/x","expires":1798227600.5,"httpOnly":false,"secure":false,"session":false,"sourceScheme":"NonSecure"},{"name":"kept","value":"old","domain":"app.example","path":"/","session":true}]"#
+    let present = r#"[{"name":"kept","value":"new","domain":"app.example","path":"/","session":true}]"#
+    let repair = plan_cookie_repair(saved, present, false)?
+    let missing = repair.cookies_to_set.clone()
+    assert missing.len() == 2 && !repair.clear_first
+    assert missing[0] == r#"{"url":"https://app.example/","name":"sess","value":"a\"b","path":"/","secure":true,"httpOnly":true,"sameSite":"Lax"}"#
+    assert missing[1] == r#"{"url":"http://example.com/","name":"all","value":"2","path":"/x","domain":".example.com","secure":false,"httpOnly":false,"expires":1798227600.5}"#
+}
+
+test "cookies that Chrome did not write in time are replaced" {
+    let saved = r#"[{"name":"a","value":"new","domain":"app.example","path":"/","sourceScheme":"Secure"}]"#
+    let old = r#"[{"name":"a","value":"old","domain":"app.example","path":"/"}]"#
+    let signed_out = r#"[{"name":"a","value":"new","domain":"app.example","path":"/"},{"name":"b","value":"1","domain":"app.example","path":"/"}]"#
+    for present in [old, signed_out] {
+        let repair = plan_cookie_repair(saved, present, true)?
+        assert repair.clear_first && repair.cookies_to_set.len() == 1
+        assert plan_cookie_repair(saved, present, false)?.cookies_to_set.is_empty()
+    }
+    let same = plan_cookie_repair(saved, saved, true)?
+    assert !same.clear_first && same.cookies_to_set.is_empty()
+}
+
+test "the file of a saved login is read back" {
+    let content = parse_login_file(r#"{"allowed_hosts":["a.example","*.b.example"],"cookies":[{"name":"x"}]}"#)?
+    assert content.allowed_hosts == ["a.example", "*.b.example"] && content.cookies == r#"[{"name":"x"}]"#
+    let without_hosts: Option<SavedLoginContent> = try parse_login_file(r#"{"cookies":[]}"#)
+    assert without_hosts is .None
+}

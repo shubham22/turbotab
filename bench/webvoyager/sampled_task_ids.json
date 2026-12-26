@@ -1,0 +1,30 @@
+{
+  "first half": [
+    "Allrecipes--15", "Allrecipes--36", "Amazon--5", "Amazon--26", "Apple--22",
+    "Apple--0", "ArXiv--22", "ArXiv--27", "BBC News--26", "BBC News--19",
+    "Booking--19", "Booking--38", "Cambridge Dictionary--5", "Cambridge Dictionary--10", "Coursera--41",
+    "Coursera--10", "ESPN--8", "ESPN--30", "GitHub--20", "GitHub--15",
+    "Google Flights--35", "Google Flights--11", "Google Map--9", "Google Map--30", "Google Search--36",
+    "Google Search--13", "Huggingface--27", "Huggingface--5", "Wolfram Alpha--3", "Wolfram Alpha--17"
+  ],
+  "second half": [
+    "Allrecipes--41", "Allrecipes--9", "Amazon--1", "Amazon--29", "Apple--25",
+    "Apple--15", "ArXiv--39", "ArXiv--21", "BBC News--40", "BBC News--32",
+    "Booking--9", "Booking--41", "Cambridge Dictionary--16", "Cambridge Dictionary--27", "Coursera--23",
+    "Coursera--19", "ESPN--34", "ESPN--12", "GitHub--2", "GitHub--13",
+    "Google Flights--2", "Google Flights--40", "Google Map--39", "Google Map--8", "Google Search--20",
+    "Google Search--27", "Huggingface--26", "Huggingface--39", "Wolfram Alpha--0", "Wolfram Alpha--32"
+  ],
+  "unseen tasks": [
+    "Amazon--17", "Amazon--36", "Amazon--8", "Amazon--28", "Apple--10",
+    "Apple--26", "Apple--6", "Apple--36", "ArXiv--5", "ArXiv--19",
+    "ArXiv--0", "ArXiv--7", "BBC News--7", "BBC News--0", "BBC News--15",
+    "BBC News--10", "Booking--25", "Booking--3", "Booking--43", "Booking--24",
+    "Coursera--9", "Coursera--25", "Coursera--18", "Coursera--38", "ESPN--32",
+    "ESPN--17", "ESPN--41", "ESPN--6", "GitHub--10", "GitHub--18",
+    "GitHub--32", "GitHub--9", "Google Flights--12", "Google Flights--26", "Google Flights--21",
+    "Google Flights--30", "Google Map--34", "Google Map--12", "Google Map--22", "Google Map--16",
+    "Huggingface--41", "Huggingface--16", "Huggingface--12", "Huggingface--28", "Wolfram Alpha--11",
+    "Wolfram Alpha--20", "Wolfram Alpha--42", "Wolfram Alpha--8"
+  ]
+}

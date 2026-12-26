@@ -1,0 +1,10 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Checkout</title>
+<style>body{font:16px system-ui;margin:24px;max-width:640px}label{display:block;margin:10px 0}input,select,button{font:inherit;padding:6px}</style></head>
+<body><h1>Checkout</h1><form id="f">
+<label>Full name <input name="name" required></label><label>Email <input name="email" type="email" required></label>
+<label>Street <input name="street"></label><label>City <input name="city"></label>
+<label>Country <select name="country"><option value="">Choose</option><option>Canada</option><option>France</option><option>India</option><option>United States</option></select></label>
+<label>Delivery date <input name="date" type="date"></label>
+<label><input type="radio" name="ship" value="standard" checked> Standard</label><label><input type="radio" name="ship" value="express"> Express</label>
+<label><input type="checkbox" name="terms" required> I accept the terms</label><button>Place order</button></form><p id="out" role="alert"></p>
+<script>document.getElementById('f').addEventListener('submit',async e=>{e.preventDefault();const d=Object.fromEntries(new FormData(e.target));document.querySelector('button').disabled=true;const r=await fetch('/api/order',{method:'POST',body:JSON.stringify(d)});const j=await r.json();document.getElementById('f').remove();document.getElementById('out').textContent='Order '+j.id+' placed for '+j.name});</script></body></html>

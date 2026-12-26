@@ -1,0 +1,40 @@
+/// `turbotab login`: a person signs in to a site by hand, and TurboTab keeps the login for later runs.
+namespace turbotab
+
+/// How often the cookies are saved while the window is open, in nanoseconds. Once it is closed, it is too
+/// late to ask for them. Asking takes about 1 ms.
+const SIGN_IN_SAVE_INTERVAL_NS: u64 = 50_000_000
+
+/// Shows a browser window at the command's URL until the person closes it, and saves the login all along.
+pub fn run_sign_in_window(command: TurboTabCommand) needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { BrowserError } {
+    if std.os.linux() && (std.sys.Env.var("DISPLAY") ?? "").is_empty() && (std.sys.Env.var("WAYLAND_DISPLAY") ?? "").is_empty() {
+        fail BrowserError { kind: .Refused, message: "turbotab login shows a window, and there is no display here. Sign in on a computer with one and copy the folder of the saved login" }
+    }
+    let b = BrowserSession.start(command.launch_options(), command.secret_vault()?)?
+    defer b.close()
+    let hosts = std.text.join(b.reach.only_hosts, ", ")
+    b.go_to_address(command.url)?
+    std.sys.Stdio.eprintln("Sign in in the browser window, then close it. Reachable are only $hosts")
+    let told: u64 = 0
+    loop {
+        while told < b.hosts_out_of_reach.len() {
+            std.sys.Stdio.eprintln("Blocked ${b.hosts_out_of_reach[told]}. If the sign-in needs it, start again with one more --only")
+            told += 1
+        }
+        let next_save = std.sys.Clock.now() + SIGN_IN_SAVE_INTERVAL_NS
+        let is_open = try {
+            while std.sys.Clock.now() < next_save && !b.tabs.is_empty() {
+                let _ = b.handle_next_message(next_save - std.sys.Clock.now())?
+            }
+            b.save_login()?
+            !b.tabs.is_empty()
+        }
+        match is_open {
+            .Ok(true) => (),
+            .Ok(false) => break,
+            .Err(BrowserError { kind: .BrowserGone, .. }) => break,
+            .Err(e) => fail e,
+        }
+    }
+    std.sys.Stdio.eprintln("Saved the login. Agents can use it with --profile, on $hosts only")
+}

@@ -1,0 +1,113 @@
+/// Leaves blocks of lines out of an answer that the model has just read, such as the menu of a site.
+namespace turbotab
+
+/// A shorter block costs less to repeat than to describe.
+const MIN_REPEATED_LINES: u64 = 5
+const MIN_REPEATED_BYTES: u64 = 250
+
+/// Where a line that the text before had many times is looked for.
+const MAX_PLACES_PER_LINE: u64 = 8
+
+/// Longest part of a line that names the start or the end of a block, in bytes.
+const BLOCK_EDGE_BYTES: u64 = 80
+
+/// `after` without its blocks of repeated lines, those that `before` had in the same order. One line
+/// stands in for each block and names its first and last line. In a new document the controls have new
+/// numbers, so the numbers do not count there.
+pub fn leave_out_repeated_lines(before: str, after: str, new_document: bool) -> str {
+    let old_lines = comparable_lines(before, new_document)
+    let new_lines = comparable_lines(after, new_document)
+    let shown_lines = after.split("\n")
+    let places: Map<str, Vec<u64>> = Map.new()
+    for i in 0..old_lines.len() {
+        let known = places.lookup(old_lines[i]) ?? []
+        if known.len() < MAX_PLACES_PER_LINE {
+            known.push(i)
+            places.insert(old_lines[i].clone(), known)
+        }
+    }
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < new_lines.len() {
+        let length = longest_repeated_block(old_lines, new_lines, at, places.lookup(new_lines[at]) ?? [])
+        let bytes: u64 = 0
+        for i in at..at + length {
+            bytes += shown_lines[i].len()
+        }
+        if length >= MIN_REPEATED_LINES && bytes >= MIN_REPEATED_BYTES {
+            let place = if new_document { "on the page before" } else { "before" }
+            out.push("($length lines as $place, from ${block_edge(shown_lines[at])} to ${block_edge(shown_lines[at + length - 1])}. Use names, or look to see them)")
+            at += length
+        } else {
+            out.push(shown_lines[at].clone())
+            at += 1
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+/// How many lines from `at` on also follow each other in `old_lines`, at the best of `places`.
+priv fn longest_repeated_block(old_lines: Vec<str>, new_lines: Vec<str>, at: u64, places: Vec<u64>) -> u64 {
+    let best: u64 = 0
+    for place in places {
+        let n: u64 = 0
+        while at + n < new_lines.len() && place + n < old_lines.len() && new_lines[at + n] == old_lines[place + n] {
+            n += 1
+        }
+        if n > best {
+            best = n
+        }
+    }
+    best
+}
+
+priv fn comparable_lines(text: str, without_numbers: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        out.push(if without_numbers { without_control_numbers(line) } else { line.clone() })
+    }
+    out
+}
+
+/// Turns `[12 button "Save"]` into `[button "Save"]`.
+priv fn without_control_numbers(line: str) -> str {
+    let out = ""
+    let kept: u64 = 0
+    let at: u64 = 0
+    while at < line.len() {
+        if line.byte(at) == '[' {
+            let end = at + 1
+            while end < line.len() && line.byte(end) >= '0' && line.byte(end) <= '9' {
+                end += 1
+            }
+            if end > at + 1 && end < line.len() && line.byte(end) == ' ' {
+                out.push(line[kept..at + 1])
+                kept = end + 1
+                at = end
+            }
+        }
+        at += 1
+    }
+    out.push(line[kept..])
+    out
+}
+
+priv fn block_edge(line: str) -> str {
+    if line.len() <= BLOCK_EDGE_BYTES {
+        return line.clone()
+    }
+    "${line[0..std.bytes.utf8_safe_prefix_len(line, BLOCK_EDGE_BYTES)]}…"
+}
+
+test "a block that the page before had is summed up in one line" {
+    let menu = "[1 link \"Department of furniture and lamps\"]\n[2 link \"Department of books and magazines\"]\n[3 link \"Department of clothes and shoes\"]\n[4 link \"Department of gardens and tools\"]\n[5 link \"Department of toys and games\"]"
+    let long_menu = "$menu\n[6 link \"Department of pots and pans\"]\n[7 link \"Department of everything else\"]"
+    assert leave_out_repeated_lines("$long_menu\nOld", "${long_menu.replace("[", "[1")}\nNews", true) == "(7 lines as on the page before, from [11 link \"Department of furniture and lamps\"] to [17 link \"Department of everything else\"]. Use names, or look to see them)\nNews"
+    assert leave_out_repeated_lines("$long_menu\nOld", "${long_menu.replace("[", "[1")}\nNews", false).contains("books and magazines")
+}
+
+test "short blocks and lines in another order stay" {
+    assert leave_out_repeated_lines("a\nb\nc\nd\ne", "a\nb\nc\nd\ne", true) == "a\nb\nc\nd\ne"
+    assert without_control_numbers("- [12 link \"A [3 b\"] | [4 button]") == "- [link \"A [b\"] | [button]"
+    assert without_control_numbers("[12] a[b 3") == "[12] a[b 3"
+}

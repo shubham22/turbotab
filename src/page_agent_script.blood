@@ -1,0 +1,754 @@
+/// The page-side agent that reads a page into text and finds where to click.
+namespace turbotab
+
+/// Isolated-world script that turns the visible page into numbered text for a model, locates
+/// controls, and reports when the page has settled. The page cannot see or change it.
+/// `page_agent_source` fills in the visibility rules and the name shared with the timer probe.
+pub const PAGE_AGENT_SCRIPT: str = r##"(() => {
+  if (globalThis.turbotab) return;
+  const channel = '__TURBOTAB_CHANNEL__';
+  // Prototype accessors, so `<input name="children">` inside a form cannot shadow a DOM property.
+  const uncurry = f => Function.prototype.call.bind(f);
+  const getter = (P, k) => uncurry(Object.getOwnPropertyDescriptor(P.prototype, k).get);
+  const method = (P, k) => uncurry(P.prototype[k]);
+  const typeOf = getter(Node, 'nodeType'), firstChild = getter(Node, 'firstChild'), nextSibling = getter(Node, 'nextSibling');
+  const parentOf = getter(Node, 'parentNode'), valueOf = getter(Node, 'nodeValue'), textOf = getter(Node, 'textContent');
+  const connected = getter(Node, 'isConnected'), docOf = getter(Node, 'ownerDocument'), rootOf = method(Node, 'getRootNode');
+  const localName = getter(Element, 'localName'), spaceOf = getter(Element, 'namespaceURI'), attr = method(Element, 'getAttribute'), hasAttr = method(Element, 'hasAttribute');
+  const rectOf = method(Element, 'getBoundingClientRect'), rectsOf = method(Element, 'getClientRects');
+  const shadowOf = getter(Element, 'shadowRoot'), query = method(Element, 'querySelector'), matches = method(Element, 'matches');
+  const scrollTo = method(Element, 'scrollIntoView'), animationsOf = method(Element, 'getAnimations');
+  const slotted = method(HTMLSlotElement, 'assignedNodes'), frameDoc = getter(HTMLIFrameElement, 'contentDocument');
+  const viewOf = getter(Document, 'defaultView'), bodyOf = getter(Document, 'body'), rootEl = getter(Document, 'documentElement');
+  const hitDoc = method(Document, 'elementFromPoint'), hitShadow = method(ShadowRoot, 'elementFromPoint');
+  const activeOf = getter(Document, 'activeElement'), titleOf = getter(Document, 'title'), scrollerOf = getter(Document, 'scrollingElement');
+  const docQuery = method(Document, 'querySelector'), docQueryAll = method(Document, 'querySelectorAll'), shadowQueryAll = method(DocumentFragment, 'querySelectorAll'), walkerOf = method(Document, 'createTreeWalker');
+  const scrollTopOf = getter(Element, 'scrollTop'), scrollLeftOf = getter(Element, 'scrollLeft'), scrollHeightOf = getter(Element, 'scrollHeight'), scrollWidthOf = getter(Element, 'scrollWidth');
+  const slotOf = getter(Element, 'assignedSlot');
+  const labelledBy = getter(HTMLLabelElement, 'control'), send = method(EventTarget, 'dispatchEvent'), listen = method(EventTarget, 'addEventListener');
+
+  const ROLES = new Set(['button', 'link', 'checkbox', 'radio', 'switch', 'tab', 'menuitem', 'menuitemcheckbox', 'menuitemradio',
+    'option', 'combobox', 'textbox', 'searchbox', 'slider', 'spinbutton', 'treeitem']);
+  const SKIP = new Set(['script', 'style', 'noscript', 'template', 'head', 'meta', 'link', 'title', 'source', 'track', 'param', 'video', 'audio', 'progress', 'meter', 'datalist', 'desc', 'defs', 'metadata', 'symbol']);
+  const NATIVE = new Set(['button', 'input', 'select', 'textarea', 'summary']);
+  const VALUED = new Set(['textbox', 'searchbox', 'spinbutton', 'combobox', 'slider']);
+  const NAMED_ELEMENTS_MAX = 500, NAME_MAX = 160, VALUE_MAX = 120, OPTIONS_MAX = 20, TEXTAREA_MAX = 2000;
+  // A drawing may use names such as `slot` or `label` for elements of its own, which have none of the usual properties.
+  const HTML_ONLY = new Set([...NATIVE, 'slot', 'label', 'iframe', 'img', 'dialog', 'details', 'canvas']), HTML_SPACE = 'http://www.w3.org/1999/xhtml';
+  const tagOf = el => { const t = localName(el); return HTML_ONLY.has(t) && spaceOf(el) !== HTML_SPACE ? 'other-' + t : t; };
+  // The element around another one as a person sees it. What a page puts into a component's slot lies inside the component.
+  const upOf = n => typeOf(n) === 1 && slotOf(n) || parentOf(n) || n.host;
+
+  const ids = new WeakMap(), els = new Map(), labels = new Map();
+  let nextRef = 0;
+  const refFor = (el, label) => {
+    let id = ids.get(el);
+    if (!id) { id = ++nextRef; ids.set(el, id); els.set(id, new WeakRef(el)); }
+    labels.set(id, label);
+    return id;
+  };
+
+  // TurboTab opens its controls with a private character until a line is finished. A page can split `[12 button` over
+  // several nodes or hide characters in it, so its look-alikes are defused on whole lines.
+  const OPEN = '\uE000', FRAME = '\uE001', FORGED = /[\[［](?=[[^\p{L}\p{N}\p{P}\p{S}]\p{DI}]*\p{N}[[^\p{L}\p{P}\p{S}]\p{DI}]*[[^\p{L}\p{N}\p{P}\p{S}]\p{DI}]\p{L})/gv;
+  // Days of a calendar that cannot be picked fill many lines and say little.
+  const DISABLED_RUN = new RegExp('(?:' + OPEN + '\\d+ [a-z]+ "(?=[^"]*\\d)[^"]{6,}" disabled\\][\\s|]*){4,}', 'g'), NAMES = /"([^"]*)"/g;
+  const sumUpDisabled = l => l.includes(' disabled]') ? l.replace(DISABLED_RUN, run => { const names = [...run.matchAll(NAMES)]; return '(' + names.length + ' disabled, from ' + names[0][0] + ' to ' + names.at(-1)[0] + ') '; }) : l;
+  const finishLine = l => (/[\[［]/.test(l) ? l.replace(FORGED, '(') : l).replace(/^\s*==+/, '=').replaceAll(OPEN, '[').replace(FRAME, '==');
+  // The braille blank looks like a space, so it is one here.
+  const withoutMark = s => /[\uE000\uE001\u2800]/.test(s) ? s.replace(/[\uE000\uE001]/g, '').replaceAll('\u2800', ' ') : s;
+  const clean = s => withoutMark(s).replace(/\s+/g, ' ');
+  const keepSpaces = s => withoutMark(s).replace(/[\r\f\v]/g, '');
+  // A long text keeps its start and its last `tail` characters, and is never cut inside an emoji.
+  const quote = (s, max, tail = 0) => {
+    s = clean(s).trim().replace(/"/g, "'"); if (s.length <= max) return '"' + s + '"';
+    return '"' + s.slice(0, max - 1 - tail).replace(/[\uD800-\uDBFF]$/, '') + '…' + (tail ? s.slice(-tail).replace(/^[\uDC00-\uDFFF]/, '') : '') + '"';
+  };
+  // Steps name text as TurboTab showed it, without invisible characters and with other brackets and quotes than the page has.
+  const plain = s => clean(s).replace(/[\p{DI}\p{Cc}\p{Cf}]/gu, '').replace(/[\[［]/g, '(').replaceAll(']', ')').replaceAll('"', "'").trim().toLowerCase();
+
+  // The <title> inside a drawing, which browsers show as a tooltip.
+  const drawnTitle = el => { const t = query(el, 'title'); return t ? textOf(t) : ''; };
+  // Every word inside an element, also hidden ones. It names icon buttons, whose only words are for screen readers.
+  const contentName = (el, left) => {
+    let s = '';
+    for (let n = firstChild(shadowOf(el) || el); n && s.length < left; n = nextSibling(n)) {
+      const t = typeOf(n);
+      if (t === 3) s += valueOf(n);
+      else if (t === 1) {
+        const tag = tagOf(n);
+        if (SKIP.has(tag)) continue;
+        if (tag === 'select' || tag === 'textarea') continue;
+        if (tag === 'img') { s += ' ' + (attr(n, 'alt') || '') + ' '; continue; }
+        if (tag === 'svg') { s += ' ' + (attr(n, 'aria-label') || drawnTitle(n) || contentName(n, left - s.length)) + ' '; continue; }
+        if (tag === 'slot') { for (const a of slotted(n, { flatten: true })) s += typeOf(a) === 3 ? valueOf(a) : contentName(a, left - s.length); continue; }
+        const d = getComputedStyle(n).display;
+        if (d === 'none') continue;
+        const inner = attr(n, 'aria-label') || contentName(n, left - s.length);
+        s += d.startsWith('inline') ? inner : ' ' + inner + ' ';
+      }
+    }
+    return s;
+  };
+  const byIds = (el, list) => { const root = rootOf(el); return list.split(/\s+/).map(i => { const e = root.getElementById && root.getElementById(i); return e ? textOf(e) : ''; }).join(' '); };
+  const holdsText = (s, part) => clean(s).toLowerCase().includes(clean(part).trim().toLowerCase());
+  const ariaLabelOf = el => { const s = attr(el, 'aria-label'); if (s && s.trim()) return s; const l = attr(el, 'aria-labelledby'); return l ? byIds(el, l).trim() : ''; };
+  // `seen` holds the words a person sees in the control, and `labelWords` returns those of its <label>.
+  const nameOf = (el, kind, tag, seen, labelWords) => {
+    const field = tag === 'input' || tag === 'textarea' || tag === 'select';
+    let s = ariaLabelOf(el);
+    // A label that says something else than the button shows both.
+    if (s) return !/[\p{L}\p{N}]/u.test(seen) || holdsText(s, seen) ? s : seen + ' (' + s + ')';
+    if (tag === 'button' && (s = labelWords(el))) return holdsText(s, seen) ? s : s + ' ' + seen;
+    if (field) {
+      if (kind === 'button') { s = el.value || attr(el, 'alt') || attr(el, 'title'); if (s) return s; }
+      s = labelWords(el); if (s) return s;
+      s = attr(el, 'placeholder') || attr(el, 'title'); if (s && s.trim()) return s;
+    } else if (kind !== 'textbox' || seen) {
+      // A lone symbol or a count says little, so the words meant for screen readers are added.
+      s = /\p{L}/u.test(seen) ? seen : contentName(el, NAME_MAX * 2) || seen; if (s.trim()) return s; }
+    s = attr(el, 'title') || attr(el, 'placeholder'); if (s && s.trim()) return s;
+    const t = query(el, '[title]'); s = t ? attr(t, 'title') : drawnTitle(el); if (s.trim()) return s;
+    if (kind === 'link' && (s = (attr(el, 'href') || '').split(/[?#]/)[0])) return s;
+    return attr(el, 'data-testid') || attr(el, 'name') || attr(el, 'id') || '';
+  };
+
+  const editable = el => { const v = attr(el, 'contenteditable'); return v !== null && v.toLowerCase() !== 'false'; };
+  const isControl = (el, tag) => NATIVE.has(tag) || tag === 'a' && hasAttr(el, 'href') || hasAttr(el, 'onclick') || editable(el) || ROLES.has(attr(el, 'role'));
+  // A component can build its button from a native one, which is then the same control.
+  const BUILT = /^(button|link|checkbox|radio|switch|tab|option|textbox|searchbox|combobox|spinbutton|slider)$/;
+  const isPartOf = (inner, el) => BUILT.test(attr(el, 'role') || '') && !!shadowOf(el) && rootOf(inner) === shadowOf(el);
+  const kindOf = (el, tag, cs, pointer) => {
+    switch (tag) {
+      case 'a': if (hasAttr(el, 'href') || hasAttr(el, 'xlink:href')) return 'link'; break;
+      case 'button': case 'summary': return 'button';
+      case 'select': return 'select';
+      case 'textarea': return 'textbox';
+      case 'input': {
+        const t = (attr(el, 'type') || 'text').toLowerCase();
+        if (t === 'hidden') return '';
+        if (t === 'submit' || t === 'button' || t === 'reset' || t === 'image') return 'button';
+        if (t === 'checkbox' || t === 'radio' || t === 'file') return t;
+        return t === 'range' ? 'slider' : 'textbox';
+      }
+      case 'label': return '';
+    }
+    if (editable(el)) return 'textbox';
+    const role = attr(el, 'role');
+    if (role && ROLES.has(role)) return role;
+    if (hasAttr(el, 'onclick')) return 'clickable';
+    const tab = attr(el, 'tabindex');
+    if (tab !== null && +tab >= 0 && role !== 'dialog' && role !== 'region' && cs.cursor === 'pointer') return 'clickable';
+    return cs.cursor === 'pointer' && !pointer ? 'clickable' : '';
+  };
+
+  const secretFields = new WeakSet();
+  // A page can restyle the field or turn it into plain text, so every look puts the mask back.
+  const maskSecret = el => el.style.setProperty('-webkit-text-security', 'disc', 'important');
+  let optionsShown = OPTIONS_MAX;
+  const fieldText = (el, tag) => tag === 'input' || tag === 'textarea' ? el.value : editable(el) ? el.innerText : attr(el, 'aria-valuenow') || '';
+  // The state of a control. `spilled` leaves out a value that is too long and follows as text. `words` stand in for the
+  // value of a control that only looks like a field.
+  const describe = (el, kind, tag, spilled, words) => {
+    let s = '';
+    if (kind === 'select') {
+      const o = el.options, picked = [...el.selectedOptions].map(x => x.label).join(', ');
+      s += ' =' + quote(picked, VALUE_MAX) + ' options: ' + [...o].slice(0, optionsShown).map(x => clean(x.label).trim().replace(/[|\]]/g, '/')).join('|');
+      if (o.length > optionsShown) s += '|… ' + (o.length - optionsShown) + ' more. Use look with find';
+    } else if (VALUED.has(kind)) {
+      const type = tag === 'input' ? (attr(el, 'type') || '').toLowerCase() : '';
+      const v = spilled ? '' : fieldText(el, tag) || words;
+      if (type && type !== 'text' && type !== 'search') s += ' ' + type.replace(/[^a-z-]/g, '');
+      if (secretFields.has(el) && getComputedStyle(el).webkitTextSecurity === 'none') maskSecret(el);
+      if (v) s += type === 'password' || secretFields.has(el) ? ' ="•••"' : ' =' + quote(v.trimEnd().replace(/\n/g, '\\n'), VALUE_MAX, 36);
+    }
+    if (el.checked === true || attr(el, 'aria-checked') === 'true') s += ' checked';
+    if (el.disabled === true || attr(el, 'aria-disabled') === 'true') s += ' disabled';
+    if (el.readOnly === true) s += ' readonly';
+    if (attr(el, 'aria-invalid') === 'true') s += ' invalid';
+    const box = parentOf(el), x = tag === 'summary' && typeOf(box) === 1 && tagOf(box) === 'details' ? String(hasAttr(box, 'open')) : attr(el, 'aria-expanded'); if (x === 'true') s += ' expanded'; else if (x === 'false') s += ' collapsed';
+    if (attr(el, 'aria-selected') === 'true') s += ' selected';
+    if (attr(el, 'aria-pressed') === 'true') s += ' pressed';
+    const c = attr(el, 'aria-current'); if (c && c !== 'false') s += ' current';
+    return s;
+  };
+
+//__VISIBLE_TEXT_SCRIPT__
+
+  const isHiddenInput = (c, around) => {
+    for (let e = c, i = 0; e && typeOf(e) === 1 && i < 5; e = parentOf(e), i++) {
+      const r = rectOf(e), cs = getComputedStyle(e);
+      if (hidingLevel(e, r, cs, tagOf(e), around) || i === 0 && (cs.visibility !== 'visible' || !r.width || !r.height)) return true;
+    }
+    return false;
+  };
+  // A styled checkbox, radio button or file picker is often hidden, and only its label can be seen. The label then stands in for it.
+  const inputBehind = (label, around) => { const c = labelledBy(label); return c && tagOf(c) === 'input' && /^(checkbox|radio|file)$/i.test(attr(c, 'type') || '') && isHiddenInput(c, around) ? c : null; };
+  // `number` gives a control its number. Without it, controls are read as plain text.
+  // `skipMenus` leaves out navigation.
+  const makeReader = (near, number, skipMenus) => {
+    const lines = [], slots = [], seen = new Set(), done = new Set(), layers = new Map(), known = new Map();
+    let cur = '', prefix = '', lo = -Infinity, hi = Infinity, keep = false, indented = false, naming = false, held = false, visited = 0;
+    const space = () => { if (cur && !cur.endsWith(' ')) cur += ' '; };
+    const flush = () => { if (naming) { space(); return; } const s = indented ? cur.trimEnd() : cur.trim(); if (s) { lines.push(prefix + s); prefix = ''; } cur = ''; indented = false; };
+    // Text whose line breaks and indentation matter, such as code.
+    const addLines = v => { keepSpaces(v).split('\n').forEach((l, i) => { if (i) flush(); if (!cur) indented = true; cur += l; }); };
+    const addPicture = label => { space(); cur += naming ? label + ' ' : '(image ' + quote(label, 80) + ') '; };
+    const layersOf = d => { let l = layers.get(d); if (!l) layers.set(d, l = paintedLayers(d)); return l; };
+
+    // One strange element must not make the whole page unreadable.
+    const readChildren = (host, c, except) => { for (let n = firstChild(host); n; n = nextSibling(n)) if (n !== except) try { read(n, c); } catch { cur += ' (TurboTab could not read a part of this page) '; } };
+    // Whether the style of a box, which can be the one around the content of a `details`, hides the text that stands directly inside it.
+    const hidesOwnText = (n, tag, r, cs, c) => {
+      if (c.muted || c.alpha < 0.05 || c.skips || cs.visibility !== 'visible') return true;
+      const text = firstText(n), size = parseFloat(cs.fontSize); if (!text && tag !== 'textarea') return false;
+      // The size of drawn text depends on the scale of its drawing, so its box is measured.
+      return (c.drawn ? r.height < 4 : size * c.scale < 5 || c.blur > size * 0.4) || !!text && (isIndentedAway(text, cs) || isCamouflaged(n, text, cs, c, layersOf));
+    };
+    const readInside = (n, tag, c) => {
+      if (c.skips) return;
+      if (tag === 'details') {
+        const summary = summaryOf(n), style = detailsBoxStyle(n), inner = enterDetailsBox(n, style, c); if (summary) read(summary, c);
+        if (inner.cut < 3) { inner.own = hidesOwnText(n, tag, rectOf(n), style, inner); readChildren(n, inner, summary); }
+        return;
+      }
+      const given = tag === 'slot' ? slotted(n, { flatten: true }) : [];
+      if (given.length) for (const g of given) read(g, c); else readChildren(shadowOf(n) || n, c);
+    };
+    // The words a person sees inside an element, on one line, for the name of a control. `held` tells whether it holds other controls.
+    const wordsIn = (el, c) => {
+      if (!naming) visited = 0;
+      const kept = [cur, prefix, keep, indented, naming], outer = naming && held; cur = prefix = ''; keep = indented = held = false; naming = el;
+      readInside(el, tagOf(el), { ...c, row: true });
+      const s = clean(cur).trim(); [cur, prefix, keep, indented, naming] = kept; held ||= outer; return s;
+    };
+    // The first label of every control in a document or shadow root. `el.labels` would search the whole page for each control.
+    const labelled = new Map();
+    const labelOf = el => {
+      const root = rootOf(el); let m = labelled.get(root);
+      if (!m) { labelled.set(root, m = new Map()); for (const l of (typeOf(root) === 9 ? docQueryAll : shadowQueryAll)(root, 'label')) { const c = tagOf(l) === 'label' && labelledBy(l); if (c && !m.has(c)) m.set(c, l); } }
+      return m.get(el);
+    };
+    const labelWords = el => { const l = labelOf(el); return l ? wordsOf(l) || contentName(l, NAME_MAX).trim() : ''; };
+    const wordsOf = el => wordsIn(el, enterBox(el, tagOf(el), rectOf(el), getComputedStyle(el), surroundingsOf(el, known)));
+    // `around` tells what the boxes around the node mean for it. `enterBox` explains its fields.
+    const read = (n, around) => {
+      const t = typeOf(n);
+      if (t === 3) {
+        if (around.muted || around.own || around.cut || !hasVisibleSize(n, around)) return;
+        const v = valueOf(n);
+        if (keep && !around.row) { addLines(v); return; }
+        if (!/\S/.test(v)) { space(); return; }
+        const s = clean(v);
+        cur += cur.endsWith(' ') ? s.trimStart() : s;
+        return;
+      }
+      if (t !== 1) return;
+      const tag = tagOf(n);
+      if (SKIP.has(tag)) return;
+      seen.add(n);
+      if (skipMenus && (tag === 'nav' || attr(n, 'role') === 'navigation')) return;
+      // An element this large is a container, so its contents follow the number and its name stays short.
+      if (naming && ++visited > NAMED_ELEMENTS_MAX) held = true;
+      if (naming && (cur.length > NAME_MAX * 2 || visited > NAMED_ELEMENTS_MAX)) { done.add(n); return; }
+      const r = rectOf(n), top = r.top + around.dy, sized = r.width > 0 && r.height > 0;
+      // Content can run out of a box at the bottom, as in pages whose body is one screen high.
+      if (near && !naming && sized && (top > hi || top + r.height < lo && top + scrollHeightOf(n) < lo)) return;
+      const cs = getComputedStyle(n), display = cs.display, { row, pointer, dy } = around, c = enterBox(n, tag, r, cs, around);
+      if (c.cut === 3) return;
+      if (c.cut) { readInside(n, tag, c); return; }
+      const hidden = cs.visibility !== 'visible', faint = c.alpha < 0.05, unseen = c.muted || hidden || faint || c.skips;
+      c.own = hidesOwnText(n, tag, r, cs, c);
+      const inline = display.startsWith('inline') || display === 'contents', cell = display === 'table-cell', plainInline = display === 'inline';
+
+      if (tag === 'iframe') { if (sized && !unseen && !naming) readFrame(n, r, c); return; }
+      const numbered = number && !naming;
+      const behind = tag === 'label' && numbered && sized && !hidden ? inputBehind(n, around) : null;
+      const kind = naming || hidden || !sized && display !== 'contents' ? '' : behind ? attr(behind, 'type').toLowerCase() : kindOf(n, tag, cs, pointer);
+      if (faint && !(kind && (tag === 'input' || tag === 'select'))) { done.add(n); return; }
+      if (naming && !hidden && isControl(n, tag) && !isPartOf(n, naming)) held = true;
+
+      if (cell) { if (cur.trim()) cur = cur.trimEnd() + (naming ? ' ' : ' | '); }
+      else if (!inline) { if (row && display !== 'table') space(); else flush(); }
+      else if (!plainInline || parseFloat(cs.marginLeft) > 2) space();
+      c.row = display === 'table-row' || row && display !== 'table';
+
+      if (kind && numbered) {
+        const edits = tag === 'textarea' || kind === 'textbox' && editable(n), field = edits || tag === 'input' || tag === 'select';
+        const words = field ? '' : wordsIn(n, c), holds = !field && held, valued = VALUED.has(kind);
+        const name = behind ? nameOf(behind, kind, 'input', '', labelWords) : nameOf(n, kind, tag, valued ? '' : words, labelWords);
+        // A name or a value would cut a long text, so the text of a card, a consent label or an editor follows the number instead.
+        const spilled = edits && !secretFields.has(n) && fieldText(n, tag).length > VALUE_MAX;
+        const long = words.length > (kind === 'clickable' ? 100 : NAME_MAX), nested = holds || long || spilled && tag !== 'textarea';
+        const state = describe(behind || n, kind, tag, spilled, valued && !nested && !holdsText(name, words) ? words : ''), id = number(n, kind + ' ' + clean(name).trim());
+        const focus = activeOf(docOf(n)) === (behind || n) ? ' focused' : '';
+        // The text that follows says what the control is called, unless it has a label of its own.
+        const label = nested && !field ? ariaLabelOf(behind || n) : name, shown = nested && !field && holdsText(words, label) ? '' : label;
+        space();
+        cur += OPEN + id + ' ' + kind + (shown ? ' ' + quote(shown, NAME_MAX) : '') + state + focus + '] ';
+        if (nested) readInside(n, tag, { ...c, pointer: true });
+        else {
+          done.add(n);
+          if (spilled) { flush(); const v = n.value, cut = near ? v.length - TEXTAREA_MAX : 0; addLines(cut > 0 ? v.slice(0, TEXTAREA_MAX / 2) + '\n(' + cut + ' more characters)\n' + v.slice(-TEXTAREA_MAX / 2) : v); flush(); }
+        }
+        if (!inline && !cell && !row) flush();
+        return;
+      }
+      if (tag === 'select' || tag === 'textarea' && naming) return;
+      // A label replaces an icon, but not words that a person can see.
+      if (naming && !unseen && (attr(n, 'aria-label') || '').trim()) { const words = wordsIn(n, c); cur += /[\p{L}\p{N}]/u.test(words) ? words : attr(n, 'aria-label'); if (!inline) space(); return; }
+      // A picture of a few pixels is a counter, not something to look at.
+      const picture = !unseen && r.width >= 4 && r.height >= 4;
+      if (tag === 'img') { const a = attr(n, 'alt'); if (a && a.trim() && picture) addPicture(a); return; }
+      if (tag === 'canvas') { if (!naming && !unseen && r.width > 40 && r.height > 40) { space(); cur += '(canvas ' + Math.round(r.width) + 'x' + Math.round(r.height) + ') '; } return; }
+      if (tag === 'svg') {
+        const t = query(n, ':scope > title'), a = attr(n, 'aria-label') || (t ? textOf(t) : '');
+        if (a && a.trim() && picture) addPicture(a);
+        if (!c.skips && query(n, 'text,a,foreignObject,[role],[onclick]')) readChildren(n, { ...c, drawn: true, row: true, bg: query(n, 'rect,circle,ellipse,path,polygon,image,use') ? null : c.bg });
+        return;
+      }
+      if (tag === 'foreignObject') c.drawn = false;
+      if (tag === 'br') { if (row) space(); else flush(); return; }
+      if (tag === 'textarea') { if (!number && !c.own && !secretFields.has(n)) { flush(); addLines(n.value); flush(); } return; }
+
+      const role = attr(n, 'role');
+      if (naming) { }
+      else if (tag === 'dialog' || role === 'dialog' || role === 'alertdialog') { flush(); lines.push('== dialog'); }
+      else if (/^h[1-6]$/.test(tag)) { flush(); prefix = '#'.repeat(+tag[1]) + ' '; }
+      else if (tag === 'li' && !row) prefix = '- ';
+      else if (role === 'alert') { flush(); prefix = '! '; }
+
+      // A label's words already appear as the name of the control it labels.
+      if (numbered && tag === 'label' && labelledBy(n) && isShownByControl(n, c)) c.muted = true;
+      const kept = keep; keep = /^(preserve|break-spaces)/.test(cs.whiteSpaceCollapse);
+      c.pointer = cs.cursor === 'pointer';
+      readInside(n, tag, c);
+      keep = kept;
+
+      if (cell) return;
+      if (!inline) { if (row && display !== 'table') space(); else flush(); prefix = ''; }
+      else if (!plainInline || parseFloat(cs.marginRight) > 2) space();
+    };
+    const isShownByControl = (label, c) => {
+      const el = labelledBy(label), tag = tagOf(el), kind = kindOf(el, tag, getComputedStyle(el), true); if (!kind || isHiddenInput(el, c)) return false;
+      const words = wordsIn(label, c); return words.length < NAME_MAX && holdsText(nameOf(el, kind, tag, '', labelWords), words);
+    };
+    const readFrame = (el, r, c) => {
+      let d = null; try { d = frameDoc(el); } catch { }
+      flush();
+      if (!d) { slots.push([lines.length, el]); return; }
+      const b = rootEl(d); if (!b) return;
+      const mark = lines.length;
+      read(b, { ...c, own: false, pointer: false, row: false, dy: c.dy + r.top + el.clientTop, up: viewOf(d).scrollY, side: viewOf(d).scrollX, pane: null, ground: null, bg: paperOf(d, frameBackdrop(document, c.bg)) }); flush();
+      if (lines.length > mark) lines.splice(mark, 0, FRAME + ' frame');
+    };
+    const readPage = root => {
+      const h = innerHeight; if (near) { lo = -h; hi = 1.5 * h; }
+      read(root, surroundingsOf(root)); flush(); const isEmpty = !lines.length;
+      // Chrome draws an open dialog above the page even when the box around it is hidden.
+      for (const d of docQueryAll(document, TOP_LAYER)) if (!seen.has(d)) { read(d, surroundingsOf(d)); flush(); }
+      if (near) for (let y = 1; y < 12; y += 2) for (let x = 1; x < 12; x += 2) {
+        // A fixed layer can sit inside a container that is far off screen. What the pointer would hit is never skipped.
+        let e = hitAt(document, innerWidth * x / 12, h * y / 12), lost = null;
+        while (e && !seen.has(e)) { lost = e; e = parentOf(e); if (e && typeOf(e) === 11) e = e.host; }
+        // Unless the reader stopped there on purpose, as at a control whose name already holds the text.
+        if (lost && e && !done.has(e)) { read(lost, { ...surroundingsOf(lost), cut: 0 }); flush(); }
+      }
+      return { lines: lines.map(l => finishLine(near ? sumUpDisabled(l) : l)), slots, isEmpty };
+    };
+    return { readPage, wordsOf };
+  };
+
+  const hitAt = (root, x, y) => {
+    let e = typeOf(root) === 9 ? hitDoc(root, x, y) : hitShadow(root, x, y);
+    for (let s; e && (s = shadowOf(e)); ) { const i = hitShadow(s, x, y); if (!i || i === e) break; e = i; }
+    return e;
+  };
+  const inside = (outer, n) => { for (; n; n = upOf(n)) if (n === outer) return true; return false; };
+  // The part of a frame that shows its document, after borders, padding, transforms and zoom. A frame that is turned or
+  // mirrored gives a wrong place, so a pointer inside a frame counts only once the frame has felt it at the right spot.
+  const frameContent = f => {
+    const r = rectOf(f), cs = getComputedStyle(f), kx = f.offsetWidth ? r.width / f.offsetWidth : 1, ky = f.offsetHeight ? r.height / f.offsetHeight : 1;
+    return {
+      x: r.left + (f.clientLeft + px(cs.paddingLeft)) * kx, width: (f.clientWidth - px(cs.paddingLeft) - px(cs.paddingRight)) * kx,
+      y: r.top + (f.clientTop + px(cs.paddingTop)) * ky, height: (f.clientHeight - px(cs.paddingTop) - px(cs.paddingBottom)) * ky,
+    };
+  };
+  // Turns a point in a frame's window of `across` by `down` pixels into one in the window around it.
+  const outOfFrame = (f, x, y, across, down) => {
+    const c = frameContent(f), ratio = (drawn, own) => { const k = drawn / own; return !(k > 0 && k < 100) || Math.abs(k - 1) < 0.01 ? 1 : k; };
+    return [c.x + x * ratio(c.width, across), c.y + y * ratio(c.height, down)];
+  };
+  // Turns a point in an element's document into one in this frame's own window.
+  const toWindow = (el, x, y) => {
+    for (let w = viewOf(docOf(el)); w && w !== window; w = w.parent) {
+      let f = null; try { f = w.frameElement; } catch { } if (!f) break;
+      [x, y] = outOfFrame(f, x, y, w.innerWidth, w.innerHeight);
+    }
+    return [x, y];
+  };
+
+  // Pages lock their own scrolling while a dialog is open. The body's overflow counts for the window only when the root has none.
+  const isScrollLocked = d => { const flow = b => b ? getComputedStyle(b).overflowY : 'visible', root = flow(rootEl(d)); return /hidden|clip/.test(root === 'visible' ? flow(bodyOf(d)) : root); };
+
+  let slotEls = [];
+  // `behind` holds the colours that lie behind a cross-origin frame, which only the page around it knows.
+  const pageRead = (base, all, behind) => {
+    if (base > nextRef) nextRef = base;
+    if (behind !== undefined) backdrop = behind;
+    const root = rootEl(document);
+    if (!root) return { url: location.href, title: '', text: '', slots: [], ref: nextRef, up: 0, down: 0 };
+    optionsShown = all ? 500 : OPTIONS_MAX;
+    const { lines, slots } = makeReader(!all, refFor).readPage(root);
+    slotEls = slots.map(s => s[1]);
+    const box = scrollerOf(document) || root, locked = isScrollLocked(document);
+    return { url: location.href, title: finishLine(clean(titleOf(document))), text: lines.join('\n'), slots: slots.map(s => s[0]), ref: nextRef,
+      up: locked ? 0 : +(scrollY / innerHeight).toFixed(1), down: locked ? 0 : +Math.max(0, (box.scrollHeight - innerHeight - scrollY) / innerHeight).toFixed(1) };
+  };
+  // Menus are made of short lines. A headline, a sentence or a long line belongs to the article.
+  const isArticleLine = l => l.startsWith('# ') || l.length > 100 || /[.。]$/.test(l);
+  const pageArticle = () => {
+    const articles = docQueryAll(document, 'article'), mains = docQueryAll(document, 'main,[role="main"]'), page = bodyOf(document) || rootEl(document);
+    // `isEmpty` means that a person sees nothing in `root`. The lines can still hold a dialog that lies over the page.
+    const reading = (root, skipMenus) => root ? makeReader(false, null, skipMenus).readPage(root) : { lines: [], isEmpty: true };
+    let root = mains[0] || articles.length === 1 && articles[0] || page, { lines, isEmpty } = reading(root, false);
+    if (isEmpty) ({ lines } = reading(root = page, false));
+    // Some sites put a second main inside the first, which then also holds their menus. A shorter reading counts only when it keeps the whole article.
+    for (const part of [mains[1], root]) {
+      if (!part || !inside(root, part)) continue;
+      const found = reading(part, true), kept = new Set(found.lines);
+      if (!found.isEmpty && lines.every(l => kept.has(l) || !isArticleLine(l))) { lines = found.lines; break; }
+    }
+    return { url: location.href, title: finishLine(clean(titleOf(document))), text: lines.join('\n') };
+  };
+
+  // An element with `display: contents` has no box of its own, only its content has.
+  const boxesOf = el => { const own = rectsOf(el); if (own.length || getComputedStyle(el).display !== 'contents') return own; const g = docOf(el).createRange(); g.selectNodeContents(el); return g.getClientRects(); };
+  // Finds controls by label without numbering them, because another frame may own the next number.
+  const findByLabel = (want, exactKind) => {
+    const key = plain(want), cut = key.endsWith('…') ? key.slice(0, -1) : '', hits = [];
+    makeReader(false, (el, label) => {
+      const l = plain(exactKind ? label : label.slice(label.indexOf(' ') + 1));
+      if ((l === key || cut && l.startsWith(cut)) && boxesOf(el).length) hits.push(el);
+      return 0;
+    }).readPage(rootEl(document));
+    return hits;
+  };
+  // Visible text or pictures outside any control, for menus that open on hover and elements with only a script listener.
+  const findByText = want => {
+    const key = plain(want), hits = [], walk = walkerOf(document, rootEl(document), 4);
+    const add = (el, s) => { if (plain(s) === key && rectsOf(el).length && getComputedStyle(el).visibility === 'visible') hits.push(el); };
+    while (walk.nextNode()) add(parentOf(walk.currentNode), valueOf(walk.currentNode));
+    for (const i of docQueryAll(document, 'img[alt]')) add(i, attr(i, 'alt'));
+    return hits;
+  };
+  // A link around a button of the same name leaves the button, which is what a person would press.
+  const innermost = hits => hits.length > 1 ? hits.filter(h => !hits.some(o => o !== h && inside(h, o))) : hits;
+  const matchesOf = (name, anyText) => { const hits = innermost(findByLabel(name.trim(), false)); return !hits.length && anyText ? findByText(name.trim()) : hits; };
+  // The frame around a same-origin frame already counts its controls.
+  const readByParent = () => { try { return !!frameElement; } catch { return false; } };
+  const countMatches = (name, anyText) => ({ count: readByParent() ? 0 : matchesOf(name, anyText).length });
+  // Cards link their picture and their headline to the same address, so either one will do. Two links with words may still do different things.
+  const hasWords = el => /\S/.test(el.textContent);
+  const leadToOnePlace = hits => { const to = hits.length > 1 && tagOf(hits[0]) === 'a' && attr(hits[0], 'href'); return !!to && hits.filter(hasWords).length === 1 && !/^(#|javascript:)/i.test(to) && hits.every(h => tagOf(h) === 'a' && attr(h, 'href') === to && attr(h, 'onclick') === attr(hits[0], 'onclick') && docOf(h) === docOf(hits[0])); };
+  const DIALOG = 'dialog,[role="dialog"],[aria-modal="true"]';
+  // The dialog that lies over the middle and all corners of an element, or null.
+  const dialogOver = el => {
+    let over = null;
+    for (const r of boxesOf(el)) {
+      const x = Math.min(3, r.width / 2), y = Math.min(3, r.height / 2);
+      for (const [px, py] of [[r.left + r.width / 2, r.top + r.height / 2], [r.left + x, r.top + y], [r.right - x, r.top + y], [r.left + x, r.bottom - y], [r.right - x, r.bottom - y]]) {
+        let d = hitAt(docOf(el), px, py); while (d && !(typeOf(d) === 1 && d.matches(DIALOG))) d = upOf(d);
+        if (!d || inside(d, el) || over && over !== d) return null; over = d;
+      }
+    }
+    return over;
+  };
+  // An open dialog often repeats a field of the page under it. A person means the one in the dialog. A chat box that merely lies over a match settles nothing.
+  const withoutCovered = hits => { const over = new Map(hits.map(h => [h, dialogOver(h)])), inFront = hits.filter(h => !over.get(h)); return inFront.length && hits.every(h => !over.get(h) || inFront.every(f => inside(over.get(h), f))) ? inFront : hits; };
+  const isInReach = el => [...boxesOf(el)].some(r => { const h = r.width > 0 && r.height > 0 && hitAt(docOf(el), r.left + r.width / 2, r.top + r.height / 2); return !!h && inside(el, h); });
+  const numberedControl = n => { const [, kind, name] = labels.get(n).match(/^(\S*) ?(.*)$/s); return finishLine(OPEN + n + ' ' + kind + (name ? ' ' + quote(name, 80) : '') + ']'); };
+  // Numbered controls whose name shares most of its words with `want`.
+  const closestControls = want => {
+    const wordsOfName = s => new Set(plain(s).match(/[\p{L}\p{N}]+/gu) || []), wanted = wordsOfName(want), close = [];
+    for (const [n, label] of labels) {
+      const el = els.get(n)?.deref(); if (!el || !connected(el) || !boxesOf(el).length) continue;
+      const has = wordsOfName(label.slice(label.indexOf(' ') + 1)), shared = [...wanted].filter(w => has.has(w)).length;
+      if (shared * 2 > wanted.size) close.push([shared / (wanted.size + has.size), n]);
+    }
+    return close.length ? 'close to it is ' + close.sort((a, b) => b[0] - a[0]).slice(0, 3).map(c => numberedControl(c[1])).join(' or ') : '';
+  };
+  // `takes` settles a name that several controls share, such as a search field and its button.
+  const resolve = (target, anyText, takes) => {
+    if (typeof target === 'string') {
+      let hits = matchesOf(target, anyText); if (takes && hits.length > 1) { const able = hits.filter(takes); if (able.length) hits = able; }
+      if (hits.length > 1) hits = withoutCovered(hits);
+      if (hits.length === 1 || leadToOnePlace(hits)) { hits.sort((a, b) => hasWords(b) - hasWords(a)); return { el: hits.find(isInReach) || hits[0] }; }
+      if (!hits.length) return { error: 'matches no control on this page', words: closestControls(target) };
+      return { error: 'matches ' + hits.length + ' places. Use a number' };
+    }
+    const w = els.get(target), el = w && w.deref();
+    if (el && connected(el)) return { el };
+    const label = labels.get(target);
+    if (label === undefined) return { error: 'is not on this page. Look again for current numbers' };
+    // A re-render replaced the element. Its label finds the new one if it is unique.
+    const hits = findByLabel(label, true);
+    return hits.length === 1 ? { el: hits[0] } : { error: 'is gone from the page. Look again for current numbers' };
+  };
+  // This document and the same-origin frames in it, whose timers a step can start as well.
+  const documentsIn = (d, out = []) => { const w = viewOf(d); out.push(d); for (let i = 0; w && i < w.length && out.length < 20; i++) { let inner = null; try { inner = w[i].document; } catch { } if (inner) documentsIn(inner, out); } return out; };
+  const arm = on => {
+    pending.clear();
+    for (const d of documentsIn(document)) { if (on) { listen(d, channel + 'n', onTimers, true); watcher.observe(d, WATCHED); } send(d, new CustomEvent(channel + 'a', { detail: on ? 1 : 0 })); }
+  };
+  const blockerName = el => { const d = el.closest(DIALOG); return tagOf(d || el) + ' ' + quote((d || el).getAttribute('aria-label') || makeReader(false, null).wordsOf(d || el), 60); };
+  // The address of a covered link lets the model open it without the click.
+  const coveredBy = (cover, el) => { const to = el?.closest('a[href]')?.href || ''; return { error: 'is covered by another element', words: finishLine('covered by ' + blockerName(cover) + (/^https?:/.test(to) && to.length < 400 ? ', and the link leads to ' + to : '')) }; };
+  // What lies over a point of an element's document in the documents around it, when the element is in a frame.
+  const coverOfFrame = (el, x, y) => {
+    for (let w = viewOf(docOf(el)); w && w !== window; w = w.parent) {
+      let f = null; try { f = w.frameElement; } catch { } if (!f) return null;
+      [x, y] = outOfFrame(f, x, y, w.innerWidth, w.innerHeight);
+      const top = hitAt(docOf(f), x, y); if (top && top !== f) return top;
+    }
+    return null;
+  };
+  // A card, a row or a tree item can hold controls or whole pages of its own, and a click there would do something else.
+  const EMBEDDED = new Set(['iframe', 'frame', 'object', 'embed']);
+  const controlInside = (el, control, hit) => {
+    for (let p = hit; p && p !== el; p = upOf(p)) {
+      if (typeOf(p) !== 1 || p === control) continue;
+      const tag = tagOf(p), labelled = tag === 'label' && labelledBy(p), tab = attr(p, 'tabindex');
+      if ((EMBEDDED.has(tag) || isControl(p, tag) || labelled && labelled !== control || tab !== null && +tab >= 0) && !isPartOf(p, el)) return p;
+    }
+    return null;
+  };
+  // The texts of an element that belong to no control inside it.
+  const ownTexts = (el, control) => {
+    const texts = [], walk = walkerOf(docOf(el), el, 4);
+    for (let i = 0; i < 100 && texts.length < 6 && walk.nextNode(); i++) { const t = walk.currentNode; if (/\S/.test(valueOf(t)) && !controlInside(el, control, parentOf(t))) texts.push(t); }
+    return texts;
+  };
+  const whyNotClickable = control => control.disabled === true || control.matches(':disabled') || attr(control, 'aria-disabled') === 'true' ? 'is disabled' : tagOf(control) === 'input' && attr(control, 'type') === 'file' ? 'is a file picker, which TurboTab does not support yet' : '';
+  // Whether all words of `name` stand next to each other in the text that `el` visibly draws.
+  const drawsWords = (el, control, name) => {
+    const words = s => ' ' + (plain(s).match(/[\p{L}\p{N}]+/gu) || []).join(' ') + ' ';
+    return words(ownTexts(el, control).filter(t => parentOf(t).checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })).map(valueOf).join(' ')).includes(words(name));
+  };
+  // Some buttons are drawn text under a transparent input that takes every click. Its name, if it has one, is the drawn text.
+  const isDrawnButton = (inner, el, control) => {
+    if (isShown(inner) || tagOf(inner) !== 'input' || !/^(submit|button|image|file)$/i.test(attr(inner, 'type') || '')) return false;
+    const name = [ariaLabelOf(inner), attr(inner, 'value'), attr(inner, 'alt'), inner.labels?.[0]?.textContent, attr(inner, 'title')].find(s => s && s.trim());
+    return !name || drawsWords(el, control, name);
+  };
+  const locate = (target, anyText) => {
+    const f = resolve(target, anyText); if (f.error) return f;
+    const el = f.el, control = tagOf(el) === 'label' && labelledBy(el) || el;
+    const problem = whyNotClickable(control); if (problem) return { error: problem };
+    const w = viewOf(docOf(el)), box = () => { let best = null; for (const r of boxesOf(el)) if (r.width > 0 && r.height > 0 && (!best || r.width * r.height > best.width * best.height)) best = r; return best; };
+    let r = box(); if (!r) return { error: 'has no visible area' };
+    const off = r => {
+      const cx = r.left + r.width / 2, cy = r.top + r.height / 2, [x, y] = toWindow(el, cx, cy);
+      return cx < 0 || cy < 0 || cx > w.innerWidth || cy > w.innerHeight || x < 0 || y < 0 || x > innerWidth || y > innerHeight;
+    };
+    const aim = (x, y) => {
+      const [px, py] = toWindow(el, x, y); goal = [x, y, w]; watchPointer(w); arm(true); touched = pointed = false; aimed = true;
+      return { x: +px.toFixed(1), y: +py.toFixed(1), across: innerWidth, down: innerHeight, framed: w !== window };
+    };
+    let hit = null, cover = null, inner = null, transparent = null;
+    const attempt = (x, y) => {
+      const h = hitAt(docOf(el), x, y); if (!h) return null;
+      hit = h; if (cover = coverOfFrame(el, x, y)) return null;
+      if (!inside(el, h)) { const label = h.closest('label'); return label?.control === el && !controlInside(label, el, h) ? aim(x, y) : null; }
+      const other = controlInside(el, control, h); if (!other || other === transparent) return aim(x, y);
+      inner = other; return null;
+    };
+    for (let pass = 0; pass < 2; pass++) {
+      if (pass || off(r)) { scrollTo(el, { block: 'center', inline: 'center', behavior: 'instant' }); r = box(); if (!r) return { error: 'has no visible area' }; }
+      for (const [fx, fy] of [[.5, .5], [.2, .5], [.8, .5], [.5, .2], [.5, .8], [.05, .5]]) { const spot = attempt(r.left + r.width * fx, r.top + r.height * fy); if (spot) return spot; }
+    }
+    if (inner) {
+      for (const text of ownTexts(el, control)) {
+        const range = docOf(el).createRange(); range.selectNodeContents(text); let t = range.getBoundingClientRect(); if (!t.width || !t.height) continue;
+        if (off(t)) { scrollTo(parentOf(text), { block: 'center', inline: 'center', behavior: 'instant' }); t = range.getBoundingClientRect(); }
+        const spot = attempt(t.left + t.width / 2, t.top + t.height / 2); if (spot) return spot;
+      }
+      r = box(); for (const [x, y] of r ? [[r.left + 3, r.top + r.height / 2], [r.right - 3, r.top + r.height / 2], [r.left + r.width / 2, r.top + 3], [r.left + r.width / 2, r.bottom - 3]] : []) { const spot = attempt(x, y); if (spot) return spot; }
+      if (r && isDrawnButton(inner, el, control)) {
+        const problem = whyNotClickable(inner); if (problem) return { error: problem };
+        transparent = inner; const spot = attempt(r.left + r.width / 2, r.top + r.height / 2); if (spot) return spot;
+      }
+      return { error: 'is covered by a control inside it. Use that control instead', words: finishLine('covered by ' + blockerName(inner)) };
+    }
+    if (cover) return coveredBy(cover, el);
+    if (hit && inside(hit, el)) return { error: 'cannot be clicked. Its container cuts it off or it ignores the pointer' };
+    return hit ? coveredBy(hit, el) : { error: 'is outside the visible page' };
+  };
+
+  const inputType = (el, tag) => tag === 'input' ? (attr(el, 'type') || 'text').toLowerCase() : '';
+  const whyNotTypable = (el, tag) => {
+    const type = inputType(el, tag);
+    if (tag === 'select') return 'is a select. Use the select step';
+    if (type === 'file') return 'is a file picker, which TurboTab does not support yet';
+    if (/^(checkbox|radio|submit|button|reset|image)$/.test(type)) return 'is a ' + type + '. Use the click step';
+    if (tag === 'button' || tag === 'summary' || tag === 'a' && !editable(el)) return 'is a ' + (tag === 'a' ? 'link' : 'button') + '. Use the click step';
+    return el.disabled === true || el.readOnly === true ? 'cannot be edited' : '';
+  };
+  // Some fields hand the focus to an invisible or overlaid input. Any other field that has the focus is not the one that was asked for.
+  const standsIn = (now, el) => { const a = rectOf(now), b = rectOf(el); return a.width < 5 || a.height < 5 || +getComputedStyle(now).opacity < 0.05 || a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top; };
+  let focusBefore = null;
+  // Puts the caret in a field and selects what is there, so typing replaces it.
+  const isTypable = el => !whyNotTypable(el, tagOf(el));
+  const focusField = (target, clicked) => {
+    const f = resolve(target, false, isTypable); if (f.error) return f;
+    const el = f.el, tag = tagOf(el), type = inputType(el, tag), problem = whyNotTypable(el, tag);
+    if (problem) return { error: problem };
+    scrollTo(el, { block: 'nearest', inline: 'nearest', behavior: 'instant' });
+    if (!clicked) { arm(true); touched = false; focusBefore = deepActive(); el.focus({ preventScroll: true }); }
+    const now = deepActive(), takesText = now && (editable(now) || /^(input|textarea)$/.test(tagOf(now))) && !whyNotTypable(now, tagOf(now));
+    if (!now || !(now === el || inside(el, now) || takesText && (standsIn(now, el) || clicked && now !== focusBefore))) return { mode: 'click' };
+    selectAll(now);
+    const picker = type === 'date' || type === 'time' || type === 'datetime-local' || type === 'month' || type === 'week' || type === 'color' || type === 'range';
+    return { mode: picker ? 'value' : tag === 'textarea' || editable(now) ? 'lines' : 'keys' };
+  };
+  const originOf = el => viewOf(docOf(el)).location.origin;
+  const fieldOrigin = target => { const f = resolve(target, false, isTypable); return f.error ? f : { origin: originOf(f.el) }; };
+  // Key presses go to whatever has the focus, and a page can move it. A secret is set on the checked field itself.
+  const fillSecret = (target, value, origin) => {
+    const f = resolve(target, false, isTypable); if (f.error) return f;
+    const el = f.el, tag = tagOf(el), problem = whyNotTypable(el, tag);
+    if (problem) return { error: problem };
+    if (tag !== 'input' && tag !== 'textarea') return { error: 'is not a form field. Secrets only go into form fields' };
+    el.focus({ preventScroll: true });
+    if (!connected(el) || originOf(el) !== origin) return { error: 'moved to another site' };
+    secretFields.add(el);
+    maskSecret(el);
+    return putValue(el, value);
+  };
+  const deepActive = () => { let a = activeOf(document); for (;;) { const s = a && shadowOf(a); if (s && s.activeElement) { a = s.activeElement; continue; } if (a && tagOf(a) === 'iframe') { let d = null; try { d = frameDoc(a); } catch { } if (d && activeOf(d)) { a = activeOf(d); continue; } } return a; } };
+  const selectAll = el => {
+    if (typeof el.select === 'function') { el.select(); return; }
+    const d = docOf(el), s = viewOf(d).getSelection(), r = d.createRange(); r.selectNodeContents(el); s.removeAllRanges(); s.addRange(r);
+  };
+  const setValue = (target, value) => { const f = resolve(target); return f.error ? f : putValue(f.el, value); };
+  const setFocusedValue = value => putValue(deepActive(), value);
+  const putValue = (el, value) => {
+    const W = viewOf(docOf(el)), tag = tagOf(el);
+    arm(true); touched = false;
+    if (tag === 'select') {
+      const want = value.trim().toLowerCase(), o = [...el.options];
+      const pick = o.find(x => x.label.trim().toLowerCase() === want) || o.find(x => x.value.toLowerCase() === want);
+      if (!pick) return { error: 'has no such option', words: finishLine('options: ' + o.slice(0, OPTIONS_MAX).map(x => quote(x.label, 60)).join(' ') + (o.length > OPTIONS_MAX ? ' and ' + (o.length - OPTIONS_MAX) + ' more' : '')) };
+      if (pick.disabled) return { error: 'has that option disabled' };
+      if (!el.multiple) el.value = pick.value;
+      pick.selected = true;
+    } else if (tag === 'input' || tag === 'textarea') {
+      Object.getOwnPropertyDescriptor((tag === 'input' ? W.HTMLInputElement : W.HTMLTextAreaElement).prototype, 'value').set.call(el, value);
+      if (el.value === '' && value !== '') return { error: 'does not accept that value. Dates need the form 2026-12-31' };
+    } else return { error: 'is not a select. Use the click step' };
+    el.dispatchEvent(new W.Event('input', { bubbles: true, composed: true }));
+    el.dispatchEvent(new W.Event('change', { bubbles: true }));
+    return {};
+  };
+  const scrollPage = (where, target) => {
+    arm(true); touched = false;
+    if (target !== null) { const f = resolve(target); if (f.error) return f; scrollTo(f.el, { block: 'center', behavior: 'instant' }); return {}; }
+    // The document in the middle of the window, which can be a frame that fills it.
+    let doc = document, e = hitAt(doc, innerWidth / 2, innerHeight / 2), alien = false;
+    for (let d; e && tagOf(e) === 'iframe'; doc = d, e = hitAt(d, viewOf(d).innerWidth / 2, viewOf(d).innerHeight / 2)) { d = null; try { d = frameDoc(e); } catch { } if (!d) { alien = true; break; } }
+    const root = scrollerOf(document) || rootEl(document), inner = scrollerOf(doc) || rootEl(doc);
+    const dir = where === 'up' || where === 'top' ? -1 : 1, whole = where === 'top' || where === 'bottom';
+    const can = b => dir > 0 ? b.scrollTop + b.clientHeight < b.scrollHeight - 1 : b.scrollTop > 0;
+    const free = (b, d) => can(b) && b.scrollHeight > b.clientHeight + 1 && !isScrollLocked(d);
+    // A person's wheel scrolls the open dialog, or else the page, or else the pane under the pointer.
+    let pane = null, front = false;
+    for (let p = e; p; p = parentOf(p) || p.host) if (typeOf(p) === 1) {
+      const cs = getComputedStyle(p);
+      if (!pane && /auto|scroll/.test(cs.overflowY) && can(p) && p !== inner) pane = p;
+      if (cs.position === 'fixed' || tagOf(p) === 'dialog' || /dialog/.test(attr(p, 'role') || '')) front = true;
+    }
+    let box = pane && front || !free(root, document) ? pane || (free(inner, doc) ? inner : root) : root;
+    if (box === root && !free(root, document) && alien) return { error: 'cannot scroll further ' + where, alien: true };
+    // When the page itself cannot scroll, the largest visible list or pane that can is meant.
+    if (box === root && !free(root, document)) {
+      let most = 0;
+      for (const p of docQueryAll(document, '*')) {
+        if (p.scrollHeight <= p.clientHeight + 1 || !can(p) || !/auto|scroll/.test(getComputedStyle(p).overflowY)) continue;
+        const r = rectOf(p), area = Math.max(0, Math.min(r.right, innerWidth) - Math.max(r.left, 0)) * Math.max(0, Math.min(r.bottom, innerHeight) - Math.max(r.top, 0));
+        if (area > most) { most = area; box = p; }
+      }
+    }
+    if (!can(box) || box === root && !free(root, document)) return { error: 'cannot scroll further ' + where };
+    box.scrollBy({ top: whole ? dir * box.scrollHeight : dir * box.clientHeight * 0.85, behavior: 'instant' });
+    return {};
+  };
+
+  // Settling. Resolves when nothing the action started is still running.
+  let changes = 0, touched = false, pointed = false, aimed = false, goal = [0, 0, window];
+  const pending = new Map(), isPending = () => { for (const n of pending.values()) if (n > 0) return true; return false; };
+  const opened = new Set(), watcher = new MutationObserver(l => { changes += l.length; for (const m of l) if (m.attributeName === 'open' && tagOf(m.target) === 'details') opened.add(m.target); }), WATCHED = { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['value', 'hidden', 'open', 'disabled', 'aria-expanded', 'aria-hidden', 'aria-invalid', 'aria-selected', 'class', 'src'] };
+  watcher.observe(document, WATCHED);
+  // The copy of this script inside a frame listens on the same document, so the event is not stopped here.
+  const onTimers = e => { pending.set(e.currentTarget, e.detail); };
+  listen(document, channel + 'n', onTimers, true);
+  const onPress = e => { if (e.isTrusted && e.currentTarget === goal[2]) touched = true; }, onMove = e => { if (e.isTrusted && e.currentTarget === goal[2] && Math.abs(e.clientX - goal[0]) < 3 && Math.abs(e.clientY - goal[1]) < 3) pointed = true; };
+  // Chrome replays the pointer's old position on a new page, so only a move to `goal` counts. A layer over a frame is
+  // felt by the window around it, so the window has to match too.
+  // Listening twice with the same function is harmless, and `document.open()` removes listeners without a sign.
+  const watchPointer = w => { listen(w, 'mousedown', onPress, true); listen(w, 'mousemove', onMove, true); };
+  watchPointer(window);
+  const lane = new MessageChannel(), queue = [];
+  lane.port1.onmessage = () => queue.shift()();
+  const turn = () => new Promise(r => { queue.push(r); lane.port2.postMessage(0); });
+  const pause = ms => new Promise(r => setTimeout(r, ms));
+  const frame = () => new Promise(r => { const t = setTimeout(r, 50); requestAnimationFrame(() => { clearTimeout(t); r(); }); });
+  // The content of an opened `details` can slide or fade in, which scripts cannot see. TurboTab speeds animations up, so it takes a few frames.
+  const isUnfolding = n => { const cs = detailsBoxStyle(n); return hasAttr(n, 'open') && (cs.contentVisibility === 'hidden' || +cs.opacity < 1 || cs.overflowY !== 'visible' && parseFloat(cs.height) < 5); };
+  const detailsUnfolded = async () => { for (const start = performance.now(); performance.now() - start < 100 && [...opened].some(isUnfolding);) await frame(); opened.clear(); };
+  // `patient` waits one more frame when nothing changed, for observers that only run on a frame.
+  const settle = async (cap, base, view, patient) => {
+    const start = performance.now(), first = changes;
+    let last = -1, waited = !patient, why = '';
+    for (;;) {
+      await turn(); await turn();
+      if (!isPending() && changes === last) { if (changes !== first || waited) break; await frame(); waited = true; }
+      last = changes;
+      if (performance.now() - start > cap) { why = isPending() ? 'timers' : 'changes'; break; }
+      if (isPending()) await pause(4);
+    }
+    const missed = aimed && !touched;
+    arm(false); aimed = false;
+    if (opened.size) await detailsUnfolded();
+    const seen = view ? pageRead(base, false) : null;
+    return { why, missed, blank: !!seen && !seen.text.trim() && !seen.slots.length, young: performance.now() < 3000, view: seen };
+  };
+  // `whole` returns the page text with a match, so TurboTab can check that the match is not inside a secret.
+  const waitText = async (text, cap, whole) => {
+    const start = performance.now(), want = plain(text);
+    for (;;) {
+      const at = changes, began = performance.now();
+      const now = clean(makeReader(false, null).readPage(rootEl(document)).lines.join('\n'));
+      if (plain(now).includes(want)) return { found: true, text: whole ? now : '' };
+      // Changes inside shadow roots and frames are not reported, so the page is also read again after a while.
+      const rest = Math.max(100, 10 * (performance.now() - began));
+      do { await pause(8); if (performance.now() - start > cap) return { found: false }; } while (changes === at && performance.now() - began < rest);
+    }
+  };
+  // Chrome may deliver a pointer move only with the next picture. A move that arrived needs no click to follow.
+  const pointerArrived = async () => { if (!pointed) await frame(); if (pointed) aimed = false; return { found: pointed }; };
+  const armKeys = () => { arm(true); return {}; };
+  const scrollToControl = target => scrollPage('', target);
+  const slotBox = el => ({ slot: slotEls.indexOf(el), behind: frameBackdrop(docOf(el), enterBox(el, 'iframe', rectOf(el), getComputedStyle(el), surroundingsOf(el)).bg), centre: hitAt(document, innerWidth / 2, innerHeight / 2) === el });
+  // Turns a point in a cross-origin frame into one in this window, and scrolls until it is on screen and uncovered.
+  const framePoint = (el, x, y, across, down) => {
+    const at = () => outOfFrame(el, x, y, across, down), off = p => p[0] < 0 || p[1] < 0 || p[0] > innerWidth || p[1] > innerHeight;
+    const cover = p => { const top = hitAt(docOf(el), p[0], p[1]); return top && top !== el ? top : coverOfFrame(el, p[0], p[1]); };
+    let p = at(), placed = toWindow(el, ...p);
+    if (off(placed) || cover(p)) { scrollTo(el, { block: 'center', inline: 'center', behavior: 'instant' }); p = at(); placed = toWindow(el, ...p); }
+    if (off(placed) || cover(p)) { scrollBy({ left: placed[0] - innerWidth / 2, top: placed[1] - innerHeight / 2, behavior: 'instant' }); p = at(); placed = toWindow(el, ...p); }
+    const top = cover(p); if (top) return coveredBy(top);
+    return { x: +placed[0].toFixed(1), y: +placed[1].toFixed(1), across: innerWidth, down: innerHeight };
+  };
+  const frameShown = el => ({ shown: isShown(el) });
+  globalThis.turbotab = { pageRead, pageArticle, locate, pointerArrived, focusField, fieldOrigin, fillSecret, setValue, scrollPage, settle, waitText, countMatches, slotBox, framePoint, frameShown, armKeys, setFocusedValue, scrollTo: scrollToControl };
+})()"##

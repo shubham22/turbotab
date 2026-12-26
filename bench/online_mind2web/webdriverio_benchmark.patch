@@ -1,0 +1,83 @@
+diff --git a/src/judge.ts b/src/judge.ts
+index 8328f36..238dc43 100644
+--- a/src/judge.ts
++++ b/src/judge.ts
+@@ -1,5 +1,5 @@
+ /**
+- * node src/judge.ts results/<id> [--model o4-mini] [--threshold 3]
++ * node src/judge.ts results/<id> [--model gpt-6-luna] [--threshold 3]
+  *
+  * Decides the runs a suite leaves to a judge (Online-Mind2Web): turns each
+  * run's actions and screenshots into the benchmark's trajectory format and
+@@ -50,13 +50,13 @@ const MODE = 'WebJudge_Online_Mind2Web_eval'
+ export const WEBJUDGE_PATCH = 'reasoning models: max_completion_tokens=8192 instead of max_tokens=512, no temperature'
+ const ORIGINAL_CALL = `            max_tokens=max_new_tokens,
+             temperature=temperature,`
+-const PATCHED_CALL = `            **({"max_completion_tokens": 8192} if __import__("re").match(r"o\\d|gpt-5", str(model)) else {"max_tokens": max_new_tokens, "temperature": temperature}),`
++const PATCHED_CALL = `            **({"max_completion_tokens": 8192} if __import__("re").match(r"o\\d|gpt-[56]", str(model)) else {"max_tokens": max_new_tokens, "temperature": temperature}),`
+ 
+ const { values: args, positionals } = parseArgs({
+     allowPositionals: true,
+     options: {
+-        // the model WebJudge's 86% agreement with human reviewers was measured with
+-        model: { type: 'string', default: 'o4-mini' },
++        // the WebJudge authors recommend GPT-6 Luna since o4-mini was shut down
++        model: { type: 'string', default: 'gpt-6-luna' },
+         threshold: { type: 'string', default: '3' },
+         workers: { type: 'string', default: '8' }
+     }
+@@ -125,7 +125,7 @@ async function writeTrajectory (out: string, runId: string, task: string, steps:
+ 
+ const dir = positionals[0]
+ if (!dir) {
+-    console.error('usage: node src/judge.ts results/<id> [--model o4-mini] [--threshold 3]')
++    console.error('usage: node src/judge.ts results/<id> [--model gpt-6-luna] [--threshold 3]')
+     process.exit(1)
+ }
+ if (!process.env.OPENAI_API_KEY) {
+diff --git a/src/setups.ts b/src/setups.ts
+index 697fbcf..ebe8217 100644
+--- a/src/setups.ts
++++ b/src/setups.ts
+@@ -97,6 +97,21 @@ async function playwrightDebugPort (cwd: string, run: RunOptions) {
+     return ['--config', config]
+ }
+ 
++/**
++ * TurboTab starts Chrome over a pipe too. With screenshots on, it runs the same
++ * Chrome through a script that adds a debugging port; nothing else changes.
++ */
++async function turboTabDebugPort (cwd: string, run: RunOptions) {
++    const chrome = process.env.TURBOTAB_BROWSER ?? (process.platform === 'darwin' ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : '/usr/bin/google-chrome')
++    if (!run.screenshots) {
++        return ['--browser', chrome]
++    }
++    const script = path.join(cwd, 'chrome-with-port')
++    await fs.writeFile(script, `#!/bin/sh\nexec "${chrome}" "$@" --remote-debugging-port=0\n`)
++    await fs.chmod(script, 0o755)
++    return ['--browser', script]
++}
++
+ /**
+  * Give the run directory a `wdio` binary (so both `wdio session` and
+  * `npx wdio session` resolve locally, never from the registry) and install
+@@ -173,6 +188,19 @@ async function preparePlaywrightCli (bin: string, cwd: string, screenshots: bool
+ export const SETUPS: Setup[] = [
+     mcpSetup('playwright-mcp', 'Playwright MCP', PLAYWRIGHT_MCP, ['--headless', '--isolated'], playwrightDebugPort),
+     mcpSetup('playwright-mcp-tuned', 'Playwright MCP', PLAYWRIGHT_MCP, ['--headless', '--isolated', '--snapshot-mode', 'none', '--codegen', 'none'], playwrightDebugPort),
++    {
++        id: 'turbotab',
++        label: 'TurboTab',
++        tool: { pkg: 'turbotab', env: 'TURBOTAB_VERSION' },
++        // a native program, built with `blood build -o turbotab`
++        local: () => process.env.TURBOTAB_LOCAL ? { pkg: 'turbotab', version: process.env.TURBOTAB_VERSION ?? 'local build', binPath: process.env.TURBOTAB_LOCAL, url: 'https://github.com/shubham22/turbotab' } : undefined,
++        note: 'Use the TurboTab tools to control the browser.',
++        options: async ({ binPath }, cwd, _runId, run) => ({
++            tools: [],
++            mcpServers: { browser: { type: 'stdio', command: binPath, args: ['mcp', ...(await turboTabDebugPort(cwd, run))] } },
++            allowedTools: ['mcp__browser']
++        })
++    },
+     {
+         // Stagehand's Claude Code integration: the facade MCP server with
+         // `run`, `snapshot` and `screenshot`, wired up the way

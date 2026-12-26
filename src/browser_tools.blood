@@ -1,0 +1,647 @@
+/// The six operations an agent can use, each answering with text written for a model.
+namespace turbotab
+
+/// Longest page text sent in one answer, in bytes. `look find` and `read from` reach the rest.
+pub const MAX_ANSWER_BYTES: u64 = 14_000
+
+/// The answer limit under `--no-answer-limit`, in bytes. No page has that much text.
+pub const NO_ANSWER_LIMIT_BYTES: u64 = 1_000_000_000_000
+
+/// Room that the title and the address take in an answer that was cut, in bytes.
+const ANSWER_HEADER_BYTES: u64 = 2_000
+
+/// An answer that is cut leaves out at most this much to end after a whole line.
+const MAX_LEFT_OUT_BYTES: u64 = 1_000
+
+/// What a PDF document answers with, because its viewer has no text for TurboTab.
+const PDF_NOTICE: str = "This is a PDF, which TurboTab cannot read yet."
+
+/// Lines shown before and after each match of `find`, while the result is short.
+const FIND_CONTEXT_LINES: u64 = 2
+
+/// Results of `find` above this size show only 1 line before and after each match, in bytes.
+const LONG_FOUND_BYTES: u64 = 2_500
+
+/// Longest part shown of the options of a select that stands next to a match, in bytes.
+const MAX_NEIGHBOUR_OPTIONS_BYTES: u64 = 100
+
+/// How long Chrome gets to announce a download after steps that changed nothing visible, in nanoseconds.
+const LATE_DOWNLOAD_WAIT_NS: u64 = 30_000_000
+
+/// Longest list of lines that `find` answers with, in bytes. A common word would otherwise bring back most of the page.
+const MAX_FOUND_BYTES: u64 = 5_000
+
+/// How much of a page is shown when `find` has no match, in bytes.
+const NO_MATCH_PAGE_BYTES: u64 = 1_500
+
+/// Longest text that `find` takes for the start of a word, in bytes. `AI` means the word and not the middle of `daily`.
+const MAX_WORD_START_BYTES: u64 = 3
+
+/// How much of a page an answer shows.
+@derive(Copy)
+priv enum ShownPart {
+    /// The page as it is.
+    Everything
+    /// A new page without the blocks of lines that the page before had too.
+    NewPage
+    /// Only the changes, when the model already saw this document. Otherwise like `NewPage`.
+    Changes
+}
+
+/// The answer to `open` or `act`. A failed call has one too, because the page may have changed before it failed.
+pub struct PageActionAnswer {
+    pub text: str
+    /// Whether a step failed or the page tried to download a file. The MCP server reports it as a tool error.
+    pub has_failed: bool
+}
+
+/// Opens a web address in the active tab and answers with the settled page, or with the lines that match `find`.
+/// An address that leads to a file counts as failed, because TurboTab does not download it.
+pub fn BrowserSession.tool_open_page(mut b: BrowserSession, asked_url: str, find: str) -> PageActionAnswer needs { std.sys.Clock, std.sys.Random } fails { BrowserError } {
+    b.accept_dialogs = false
+    b.has_blocked_download = false
+    b.go_to_address(asked_url)?
+    let view = b.read_settled_page(false)?
+    let text = match b.answer_with_matches(view, "", find)? {
+        .Some(answer) => answer,
+        .None => b.answer_with_page(view, "", .NewPage)?,
+    }
+    PageActionAnswer { text, has_failed: b.has_blocked_download }
+}
+
+/// Sends the active tab to a web address that the network rules allow. Does not wait for the page.
+pub fn BrowserSession.go_to_address(mut b: BrowserSession, asked_url: str) needs { std.sys.Clock } fails { BrowserError } {
+    let url = b.reach.checked_page_url(asked_url)?
+    let tab = b.active_tab_index()?
+    let session = b.tabs[tab].frames[0].session.clone()
+    b.tabs[tab].reached_private_address = false
+    b.action_started_at = std.sys.Clock.now()
+    let call = b.queue_page_command(session, "Page.navigate", "{\"url\":${json_string_literal(url)}}")
+    let body = b.await_reply(call)?
+    let error = std.json.Cursor.new(body).str_or("errorText", "") ?? ""
+    if error == "net::ERR_NAME_NOT_RESOLVED" && !b.reach.only_hosts.is_empty() {
+        fail BrowserError { kind: .Refused, message: "The page could not be opened. Its host does not exist or a redirect left the --only list" }
+    }
+    if error == "net::ERR_HTTP_RESPONSE_CODE_FAILURE" {
+        fail BrowserError { kind: .StepFailed, message: "The server answered with HTTP ${b.tabs[tab].http_status} and no page" }
+    }
+    if !error.is_empty() && error != "net::ERR_ABORTED" {
+        fail BrowserError { kind: .StepFailed, message: "The page could not be opened. Chrome reported $error" }
+    }
+}
+
+/// Runs steps, one per line, and answers with what changed on the page, or with the lines that match `find`.
+pub fn BrowserSession.tool_run_steps(mut b: BrowserSession, script: str, find: str) -> PageActionAnswer needs { std.sys.Clock, std.sys.Random } fails { BrowserError } {
+    let steps = parse_page_steps(script)?
+    let _ = b.active_tab_index()?
+    b.drain_events()?
+    b.accept_dialogs = false
+    b.has_blocked_download = false
+    let outcome = b.run_page_steps(steps)?
+    if !outcome.failure.is_empty() && !b.step_page_words.is_empty() {
+        b.page_quotes.push(b.model_safe_text(b.step_page_words))
+    }
+    let view = b.read_settled_page(outcome.patient) catch {
+        BrowserError { kind: .TimedOut, message } => fail BrowserError { kind: .TimedOut, message: "$message. Step ${outcome.done} of ${outcome.total} was the last one that ran" },
+        e => fail e,
+    }
+    if outcome.failure.is_empty() {
+        b.wait_for_late_download(view)?
+    }
+    let report = if !outcome.failure.is_empty() {
+        "Step ${outcome.done + 1} of ${outcome.total} failed and later steps were not run. ${outcome.failure}."
+    } else if b.has_blocked_download {
+        "The steps ran, but the file did not arrive."
+    } else if view.missed_click {
+        "Done, but the page did not receive the pointer."
+    } else {
+        "Done."
+    }
+    // A name that fits several controls is looked up at once, because the model needs their numbers next.
+    let short_answer = if outcome.failure.is_empty() { b.answer_with_matches(view, report, find)? } else { b.answer_with_controls_named(view, report, outcome.ambiguous_name)? }
+    let text = match short_answer {
+        .Some(answer) => answer,
+        .None => b.answer_with_page(view, report, .Changes)?,
+    }
+    PageActionAnswer { text, has_failed: !outcome.failure.is_empty() || b.has_blocked_download }
+}
+
+/// Waits for a download when the steps changed nothing visible on the page. Chrome announces some downloads a few
+/// milliseconds after the click.
+priv fn BrowserSession.wait_for_late_download(mut b: BrowserSession, view: PageView) needs { std.sys.Clock } fails { BrowserError } {
+    let tab = b.active_tab_index()?
+    if view.text.replace(" focused]", "]") != b.tabs[tab].seen_text.replace(" focused]", "]") {
+        return
+    }
+    let deadline = std.sys.Clock.now() + LATE_DOWNLOAD_WAIT_NS
+    let now = std.sys.Clock.now()
+    while !b.has_blocked_download && now < deadline {
+        let _ = b.handle_next_message(deadline - now)?
+        now = std.sys.Clock.now()
+    }
+}
+
+/// The lines of the whole page that contain `find`. When no line does, what changed on a page the model saw
+/// before, or the start of a new page. `.None` without a `find`, or when the page itself says more, such as an
+/// error page. The page does not count as seen.
+priv fn BrowserSession.answer_with_matches(mut b: BrowserSession, settled: PageView, report: str, find: str) -> Option<str> needs { std.sys.Clock, std.sys.Random } fails { BrowserError } {
+    let tab = b.active_tab_index()?
+    if find.trim().is_empty() || b.tabs[tab].http_status >= 400 || b.tabs[tab].media_type == "application/pdf" {
+        return .None
+    }
+    let view = b.read_page_now(true)?
+    let found = lines_matching(view.text, find)
+    if found.text.is_empty() {
+        if !b.tabs[tab].seen_text.is_empty() {
+            return .Some(b.answer_with_page(settled, "$report ${found.report(find)}".trim(), .Changes)?)
+        }
+        let end = std.bytes.utf8_safe_prefix_len(settled.text, if settled.text.len() > NO_MATCH_PAGE_BYTES { NO_MATCH_PAGE_BYTES } else { settled.text.len() })
+        let start = if end < settled.text.len() { "${settled.text[0..end]}…" } else { settled.text.clone() }
+        return .Some(b.format_page_answer("$report ${found.report(find)} The page starts like this.".trim(), settled, "${view.title}\n${view.url}\n\n$start")?)
+    }
+    .Some(b.answer_with_found_lines(settled, view, "$report ${found.report(find)}".trim(), found)?)
+}
+
+/// The lines of all controls called `name`, whose numbers the model needs after a refused step. `.None` when
+/// the page text does not show them.
+priv fn BrowserSession.answer_with_controls_named(mut b: BrowserSession, settled: PageView, report: str, name: str) -> Option<str> needs { std.sys.Clock, std.sys.Random } fails { BrowserError } {
+    if name.is_empty() {
+        return .None
+    }
+    let view = b.read_page_now(true)?
+    let found = lines_of_controls_named(view.text, name)
+    if found.total == 0 {
+        return .None
+    }
+    .Some(b.answer_with_found_lines(settled, view, report, found)?)
+}
+
+priv fn BrowserSession.answer_with_found_lines(mut b: BrowserSession, settled: PageView, move whole: PageView, report: str, found: FoundLines) -> str needs { std.sys.Random } fails { BrowserError } {
+    whole.unsettled = settled.unsettled.clone()
+    whole.screens_above = "0"
+    whole.screens_below = "0"
+    b.format_page_answer(report, whole, "${whole.title}\n${whole.url}\n\n${found.text}")?
+}
+
+/// Answers with the page as it is. `find` keeps only matching lines, `whole` covers all of the page.
+pub fn BrowserSession.tool_look_at_page(mut b: BrowserSession, find: str, whole: bool) -> str needs { std.sys.Clock, std.sys.Random } fails { BrowserError } {
+    let view = b.read_page_now(whole || !find.is_empty())?
+    if whole && find.is_empty() {
+        // The next answer compares against the usual part of the page, so this one is not remembered.
+        return b.format_page_answer("", view, "${view.title}\n${view.url}\n\n${view.text}")?
+    }
+    if find.is_empty() {
+        return b.answer_with_page(view, "", .Everything)?
+    }
+    let found = lines_matching(view.text, find)
+    view.screens_above = "0"
+    view.screens_below = "0"
+    b.format_page_answer(found.report(find), view, found.text)?
+}
+
+/// Answers with the main content as plain text, without control numbers, from byte `from` on.
+pub fn BrowserSession.tool_read_article(mut b: BrowserSession, from: u64) -> str needs { std.sys.Clock, std.sys.Random } fails { BrowserError } {
+    b.drain_events()?
+    let tab = b.active_tab_index()?
+    if b.tabs[tab].media_type == "application/pdf" {
+        return PDF_NOTICE
+    }
+    let Option.Some(json) = b.call_page_agent(tab, 0, "turbotab.pageArticle()")? else {
+        fail BrowserError { kind: .StepFailed, message: "The page was replaced by a new one. Read again" }
+    }
+    let text = b.model_safe_text(std.json.Cursor.new(json).str_or("text", "") ?? "")
+    if from >= text.len() && from > 0 {
+        return "There is no text after byte $from. The article has ${text.len()} bytes."
+    }
+    let start = std.bytes.utf8_safe_prefix_len(text, from)
+    let end = end_of_shown_lines(text, start, b.max_answer_bytes)
+    let part: str = text[start..end].clone()
+    let more = if end < text.len() { "\nMore text follows. Continue with from $end of ${text.len()}." } else { "" }
+    "${fence_untrusted_page_text(part, random_hex_word(4)?)}$more"
+}
+
+/// Where to cut a text of which an answer shows at most `max_bytes` from `start` on. The cut comes after a whole line,
+/// because half a number looks like a whole one. A line longer than `MAX_LEFT_OUT_BYTES` is cut in two.
+priv fn end_of_shown_lines(text: str, start: u64, max_bytes: u64) -> u64 {
+    if text.len() - start <= max_bytes {
+        return text.len()
+    }
+    let end = std.bytes.utf8_safe_prefix_len(text, start + max_bytes)
+    match (try text[start..end].rfind("\n")).ok() {
+        .Some(line_end) => if start + line_end + MAX_LEFT_OUT_BYTES < end { end } else { start + line_end + 1 },
+        .None => end,
+    }
+}
+
+/// A JPEG picture of the visible page, as base64. Refused while the page shows a secret as text.
+pub fn BrowserSession.tool_take_screenshot(mut b: BrowserSession) -> str needs { std.sys.Clock } fails { BrowserError } {
+    b.drain_events()?
+    if !b.vault.is_empty() && b.vault.names_in(b.read_page_now(true)?.text) {
+        fail BrowserError { kind: .Refused, message: "No picture was taken. The page shows a secret as plain text" }
+    }
+    let tab = b.active_tab_index()?
+    let session = b.tabs[tab].frames[0].session.clone()
+    let call = b.queue_page_command(session, "Page.captureScreenshot", r#"{"format":"jpeg","quality":70,"optimizeForSpeed":true}"#)
+    let body = b.await_reply(call)?
+    std.json.Cursor.new(body).str_or("data", "") ?? ""
+}
+
+/// Lists tabs after an optional switch to, or close of, the tab with that number.
+pub fn BrowserSession.tool_manage_tabs(mut b: BrowserSession, switch_to: u64, close: u64) -> str needs { std.sys.Clock, std.sys.Random } fails { BrowserError } {
+    b.drain_events()?
+    let _ = b.active_tab_index()?
+    let browser = CdpSessionId { raw: "" }
+    for number in [switch_to, close] {
+        if number != 0 && !b.tabs.any({ t => t.number == number }) {
+            fail BrowserError { kind: .StepFailed, message: "There is no tab $number" }
+        }
+    }
+    for t in b.tabs {
+        if t.number == close {
+            let call = b.queue_page_command(browser, "Target.closeTarget", "{\"targetId\":\"${t.frames[0].frame_id}\"}")
+            let _ = b.await_reply(call)?
+            break
+        }
+    }
+    if close != 0 {
+        b.tabs.retain { t => t.number != close }
+        if b.tabs.is_empty() {
+            let call = b.queue_page_command(browser, "Target.createTarget", r#"{"url":"about:blank"}"#)
+            let _ = b.await_reply(call)?
+        }
+    }
+    if switch_to != 0 {
+        b.active_tab = switch_to
+        let tab = b.active_tab_index()?
+        let session = b.tabs[tab].frames[0].session.clone()
+        let call = b.queue_page_command(session, "Page.bringToFront", "")
+        let _ = b.await_reply(call)?
+    }
+    let _ = b.active_tab_index()?
+    let out: Vec<str> = []
+    for t in b.tabs {
+        let mark = if t.number == b.active_tab { "* " } else { "  " }
+        out.push("$mark${t.number} ${b.quote_page_text(t.title)} ${b.model_safe_text(t.url)}")
+    }
+    fence_untrusted_page_text(std.text.join(out, "\n"), random_hex_word(4)?)
+}
+
+/// Shows the page, or the part of it that `part` names. The title is left out of the changes, because a new document is always shown in full. A page can
+/// change its own address, so a new one is named.
+priv fn BrowserSession.answer_with_page(mut b: BrowserSession, view: PageView, report: str, part: ShownPart) -> str needs { std.sys.Clock, std.sys.Random } fails { BrowserError } {
+    let tab = b.active_tab_index()?
+    let seen: str = std.mem.replace(mut b.tabs[tab].seen_text, view.text.clone())
+    let seen_url: str = std.mem.replace(mut b.tabs[tab].seen_url, view.url.clone())
+    let text = view.text.clone()
+    if part is .Everything {
+        // The model asked to see the page again.
+    } else if seen.is_empty() {
+        if b.tabs[tab].url_of_page_before != view.url {
+            text = leave_out_repeated_lines(part_that_was_shown(b.tabs[tab].text_of_page_before, b.max_answer_bytes), view.text, true)
+        }
+    } else if part is .Changes {
+        if page_text_changes(seen, view.text) is .Some(changes) {
+            let ahead = b.tabs[tab].running_prefetches()
+            if changes == NOTHING_CHANGED && view.unsettled.is_empty() && ahead > 0 {
+                // A click can need a page that was loaded ahead long before it.
+                b.add_notice("TurboTab stopped waiting because ${running_requests_text(ahead)}.")
+            }
+            return b.format_page_answer(report, view, if view.url == seen_url { changes } else { "${view.url}\n\n$changes" })?
+        }
+        text = leave_out_repeated_lines(part_that_was_shown(seen, b.max_answer_bytes), view.text, false)
+    }
+    if b.tabs[tab].http_status >= 400 {
+        b.add_notice("The server answered with HTTP ${b.tabs[tab].http_status}.")
+    }
+    if b.tabs[tab].media_type == "application/pdf" {
+        b.add_notice(PDF_NOTICE)
+    }
+    b.format_page_answer(report, view, "${view.title}\n${view.url}\n\n$text")?
+}
+
+/// The start of a page's text, up to where an answer with at most `max_answer_bytes` was cut.
+priv fn part_that_was_shown(text: str, max_answer_bytes: u64) -> str {
+    let limit = max_answer_bytes - ANSWER_HEADER_BYTES
+    text[0..std.bytes.utf8_safe_prefix_len(text, if text.len() > limit { limit } else { text.len() })].clone()
+}
+
+priv fn BrowserSession.format_page_answer(mut b: BrowserSession, report: str, view: PageView, text: str) -> str needs { std.sys.Random } fails { BrowserError } {
+    let out: Vec<str> = []
+    if !report.is_empty() {
+        out.push(report.clone())
+    }
+    for notice in b.take_notices() {
+        out.push(notice.clone())
+    }
+    if !view.unsettled.is_empty() {
+        out.push("TurboTab stopped waiting because ${view.unsettled}.")
+    }
+    let end = end_of_shown_lines(text, 0, b.max_answer_bytes)
+    let shown = ""
+    for quote in b.take_page_quotes() {
+        shown.push("$quote\n")
+    }
+    shown.push(text[0..end])
+    out.push(fence_untrusted_page_text(shown, random_hex_word(4)?))
+    if end < text.len() {
+        out.push("${text.len() - end} more bytes were cut. Use look with find, or scroll.")
+    }
+    if view.screens_above != "0" || view.screens_below != "0" {
+        out.push("${view.screens_above} screens above and ${view.screens_below} below.")
+    }
+    std.text.join(out, "\n")
+}
+
+/// Whether page text contains `want` in any letter case, accented letters included.
+pub fn page_text_contains(text: str, want: str) -> bool {
+    comparable_page_text(text).contains(comparable_page_text(want))
+}
+
+/// Page text without what differs between the page and what TurboTab shows: letter case, invisible
+/// characters, brackets and quotes. The page script compares names the same way.
+priv fn comparable_page_text(text: str) -> str {
+    std.text.lower(strip_invisible_characters(text)).replace("[", "(").replace("［", "(").replace("]", ")").replace("\"", "'")
+}
+
+/// The lines that `find` found, and how many of the matching ones fitted in the answer.
+priv struct FoundLines {
+    text: str
+    shown: u64
+    total: u64
+}
+
+priv fn FoundLines.report(f: FoundLines, find: str) -> str {
+    if f.total == 0 {
+        "Nothing on this page contains ${short_quote(find)}."
+    } else if f.shown < f.total {
+        "The first ${f.shown} of ${f.total} lines containing ${short_quote(find)}. Use a more specific text for the others."
+    } else {
+        "Lines containing ${short_quote(find)}."
+    }
+}
+
+/// Lines that contain `find` in any letter case, with their neighbours. `price | cost` finds either.
+priv fn lines_matching(text: str, find: str) -> FoundLines {
+    let lines = text.split("\n")
+    let matching: Vec<bool> = []
+    for _ in lines {
+        matching.push(false)
+    }
+    let comparable: Vec<str> = []
+    let through_controls: Vec<str> = []
+    for line in lines {
+        comparable.push(comparable_page_text(line))
+        through_controls.push(if line.contains("[") { comparable_text_through_controls(line) } else { "" })
+    }
+    let only_bars = find.replace("|", "").trim().is_empty()
+    for part in find.split(if only_bars { "\n" } else { "|" }) {
+        let want = comparable_page_text(part.trim())
+        if !want.is_empty() {
+            // A page that only has a short text inside words still shows those.
+            let as_word = want.len() <= MAX_WORD_START_BYTES && comparable.any({ line => contains_at_word_start(line, want) })
+            for i in 0..lines.len() {
+                if if as_word { contains_at_word_start(comparable[i], want) } else { comparable[i].contains(want) || contains_through_controls(through_controls[i], want) } {
+                    matching[i] = true
+                }
+            }
+        }
+    }
+    with_neighbours(lines, matching)
+}
+
+/// The name of the control whose mark, such as `[12 button "Save" disabled]`, starts at the `[` at `start`, and the byte
+/// after its `]`. The name is empty when the words of the control follow the mark. `.None` means a bracket of the page.
+priv fn control_mark_at(line: str, start: u64) -> Option<(str, u64)> {
+    let at = std.text.skip_bytes(line, start + 1, { b => std.text.is_ascii_digit(b) })
+    // The page script takes the `[` away from page text that has a letter after the number.
+    if at == start + 1 || at + 1 >= line.len() || line.byte(at) != ' ' || !std.text.is_ascii_alpha(line.byte(at + 1)) {
+        return .None
+    }
+    at = std.text.skip_bytes(line, at + 1, { b => std.text.is_ascii_alpha(b) })
+    let name = ""
+    if line[at..].starts_with(" \"") {
+        let Option.Some(quote) = (try std.text.find_from(line, "\"", at + 2)).ok() else { return .None }
+        name = line[at + 2..quote].clone()
+        at = quote + 1
+    }
+    let Option.Some(end) = (try std.text.find_from(line, "]", at)).ok() else { return .None }
+    if (try line[at..end].find(" =\"")).ok() is .Some(value) {
+        // The value of a field can hold a `]`.
+        let Option.Some(quote) = (try std.text.find_from(line, "\"", at + value + 3)).ok() else { return .None }
+        let Option.Some(after_value) = (try std.text.find_from(line, "]", quote)).ok() else { return .None }
+        end = after_value
+    }
+    .Some((name, end + 1))
+}
+
+/// `comparable_page_text` of a line with only the name left of each control, because a sentence can run on through a
+/// link. A `[` stands at both ends of a control, where TurboTab writes a space that the page may not have.
+priv fn comparable_text_through_controls(line: str) -> str {
+    let out = ""
+    let kept: u64 = 0
+    let from: u64 = 0
+    while (try std.text.find_from(line, "[", from)).ok() is .Some(start) {
+        from = start + 1
+        if control_mark_at(line, start) is .Some((name, end)) {
+            out.push("${comparable_page_text(line[kept..start].trim_end())}[${comparable_page_text(name)}[")
+            kept = line.len() - line[end..].trim_start().len()
+            from = kept
+        }
+    }
+    out.push(comparable_page_text(line[kept..]))
+    out
+}
+
+/// Whether a line from `comparable_text_through_controls` contains `want`, with or without a space at the ends of its
+/// controls. ASCII letters and digits never grow together there, so `the [5 link "red car"]` does not contain `there`.
+/// Other letters may, because a Korean particle or a Hebrew prefix often stands right beside a link.
+priv fn contains_through_controls(line: str, want: str) -> bool {
+    for start in 0..line.len() {
+        let at = start
+        let found: u64 = 0
+        while found < want.len() && at < line.len() {
+            if line.byte(at) == '[' {
+                if want.byte(found) == ' ' {
+                    found += 1
+                } else if found == 0 || joins_one_word(want.byte(found - 1), want.byte(found)) {
+                    break
+                }
+            } else if line.byte(at) == want.byte(found) {
+                found += 1
+            } else {
+                break
+            }
+            at += 1
+        }
+        if found == want.len() {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether two characters that follow each other belong to one word or number, as in `on` or `2.5`.
+priv fn joins_one_word(before: u8, after: u8) -> bool {
+    is_ascii_word_byte(before) && is_ascii_word_byte(after) || (before == '.' || before == ',') && std.text.is_ascii_digit(after)
+}
+
+/// Lines that show a numbered control called `name`, with their neighbours. A longer name that contains
+/// `name` counts only when fewer than two controls have exactly this name.
+priv fn lines_of_controls_named(text: str, name: str) -> FoundLines {
+    let lines = text.split("\n")
+    let want = comparable_page_text(name.trim())
+    while want.contains("  ") {
+        want = want.replace("  ", " ")
+    }
+    let exact: Vec<bool> = []
+    let partly: Vec<bool> = []
+    let controls: u64 = 0
+    for line in lines {
+        let comparable = comparable_page_text(line)
+        let has_control = line.contains("[") && comparable.contains(want)
+        let named = if has_control { comparable.split("'$want'").len() - 1 } else { 0 }
+        partly.push(has_control)
+        exact.push(named > 0)
+        controls += named
+    }
+    with_neighbours(lines, if controls < 2 { partly } else { exact })
+}
+
+/// The `matching` lines with their neighbours, up to `MAX_FOUND_BYTES`. Long results get fewer neighbours.
+priv fn with_neighbours(lines: Vec<str>, matching: Vec<bool>) -> FoundLines {
+    let found = found_lines_with(lines, matching, FIND_CONTEXT_LINES)
+    if found.text.len() > LONG_FOUND_BYTES { found_lines_with(lines, matching, 1) } else { found }
+}
+
+/// The `matching` lines with `neighbours` lines before and after each. A line with `…` stands between lines
+/// that do not follow each other.
+priv fn found_lines_with(lines: Vec<str>, matching: Vec<bool>, neighbours: u64) -> FoundLines {
+    let found = FoundLines { text: "", shown: 0, total: 0 }
+    let next: u64 = 0
+    let full = false
+    for i in 0..lines.len() {
+        if matching[i] {
+            found.total += 1
+            let from = if i > next + neighbours { i - neighbours } else { next }
+            let to = if i + neighbours < lines.len() { i + neighbours + 1 } else { lines.len() }
+            let more: Vec<str> = []
+            if from > next && !found.text.is_empty() {
+                more.push("…")
+            }
+            for j in from..to {
+                more.push(if matching[j] { lines[j].clone() } else { without_long_option_list(lines[j]) })
+            }
+            let block = std.text.join(more, "\n")
+            full = full || !found.text.is_empty() && found.text.len() + block.len() > MAX_FOUND_BYTES
+            if !full {
+                if from < to {
+                    found.text = if found.text.is_empty() { block } else { "${found.text}\n$block" }
+                    next = to
+                }
+                found.shown += 1
+            }
+        }
+    }
+    found
+}
+
+/// A line next to a match, with only the first options of a long select. All its controls and words stay,
+/// because the button that belongs to a match often stands there.
+priv fn without_long_option_list(line: str) -> str {
+    let Option.Some(at) = (try line.find(" options: ")).ok() else { return line.clone() }
+    let Option.Some(end) = (try std.text.find_from(line, "]", at)).ok() else { return line.clone() }
+    // An option list ends with its control. A `[` in between means that the words came from the page.
+    if end - at <= MAX_NEIGHBOUR_OPTIONS_BYTES || line[at..end].contains("[") {
+        return line.clone()
+    }
+    "${line[0..std.bytes.utf8_safe_prefix_len(line, at + MAX_NEIGHBOUR_OPTIONS_BYTES)]}…${line[end..]}"
+}
+
+/// Whether `want` stands in `line` at the start of a word. Only ASCII letters and digits before it count as the same word.
+priv fn contains_at_word_start(line: str, want: str) -> bool {
+    let from: u64 = 0
+    while (try std.text.find_from(line, want, from)).ok() is .Some(at) {
+        if at == 0 || !is_ascii_word_byte(line.byte(at - 1)) || !is_ascii_word_byte(want.byte(0)) {
+            return true
+        }
+        from = at + 1
+    }
+    false
+}
+
+priv fn is_ascii_word_byte(b: u8) -> bool {
+    b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9'
+}
+
+test "find keeps matching lines and their neighbours" {
+    assert lines_matching("0\na\nb\nPay now\nd\ne\nf", "pay").text == "a\nb\nPay now\nd\ne"
+    assert lines_matching("a\nb", "zzz").text == ""
+    assert lines_matching("Free\nb\nc\nd\ne\nf\nPaid", "free | paid").text == "Free\nb\nc\n…\ne\nf\nPaid"
+    assert lines_matching("Pay\nPay\nc\nPay", "pay").text == "Pay\nPay\nc\nPay"
+    assert lines_matching("Éditer le profil", "éditer").text == "Éditer le profil"
+    assert lines_matching("Show (3 items]", "Show [3 items]").text == "Show (3 items]"
+    assert lines_matching("a | b", "|").text == "a | b"
+}
+
+test "find reads on through links and buttons" {
+    let line = "See ( [4 link \"RFC 9110\"] ), the [5 link \"client error response\"] status code, [6 link \"Ada\"] 's [7 link] letters ."
+    for find in ["see (rfc 9110), the client", "error response status code, ada's letters", "link \"client", "RFC 9110"] {
+        assert lines_matching("$line\nNext", find).total == 1
+    }
+    for find in ["response ada", "codeada", "hecli", "in the rfc"] {
+        assert lines_matching(line, find).total == 0
+    }
+    assert lines_matching("Go the [1 link \"red car\"] way in 2. [2 link \"5 minutes\"]", "go there | 2.5 min").total == 0
+    assert lines_matching("Pay [1 textbox \"Sum\" =\"5] or\" focused] or [2 select \"Card\" =\"A\" options: 24\" b|c] now", "pay sum or card now").total == 1
+    assert lines_matching("[1 link \"東京\"] の天気", "東京の天気").total == 1
+    assert lines_matching("Risk 1.4 [95 % CI 1.1] in [12] adults", "risk 1.4 in").total == 0
+    assert lines_matching("from  [1 link \"pathlib\"]  import\t[2 link \"Path\"]", "from pathlib import path").total == 1
+}
+
+test "long results of find have fewer neighbours, and none of them hides a control" {
+    let menu = "[1 select \"Department\" options: ${std.text.repeat("Garden & Outdoor|", 40)}] [2 button \"Go\"]"
+    let beside_menu = lines_matching("$menu\nPay now", "pay").text
+    assert beside_menu.len() < 200 && beside_menu.contains("…] [2 button \"Go\"]\nPay now")
+    let row = "Pay options: ${std.text.repeat("a long description ", 20)}[3 button \"Add\"]"
+    assert lines_matching("$row\nPrice", "price").text == "$row\nPrice"
+    assert lines_matching("$menu\nPay now", "garden").text == "$menu\nPay now"
+    let page = ""
+    for i in 0..30 {
+        page.push("far before $i\nnear before $i\nPrice $i ${std.text.repeat("of a long list of things to buy ", 2)}\nnear after $i\nfar after $i\n")
+    }
+    let found = lines_matching(page, "price")
+    assert found.total == 30 && found.text.contains("near after 3") && !found.text.contains("far after 3")
+    let short = lines_matching(page, "price 3 ")
+    assert short.total == 1 && short.text.contains("far after 3")
+}
+
+test "a long text is cut after a whole line, but a very long line is cut in two" {
+    let rows = "1 | Oslo\n2 | Lima\n3 | Pune"
+    assert end_of_shown_lines(rows, 0, 12) == 9 && end_of_shown_lines(rows, 9, 12) == 18 && end_of_shown_lines(rows, 18, 12) == rows.len()
+    assert end_of_shown_lines("Title\n${std.text.repeat("é", 2000)}", 0, 1501) == 1500
+}
+
+test "find means the start of a word when the page has one" {
+    assert lines_matching("Daily news\n1\n2\n3\n4\nThe AI boom", "ai").text == "3\n4\nThe AI boom"
+    assert lines_matching("Daily news\n1\n2\n3", "ai").text == "Daily news\n1\n2"
+    assert lines_matching("US$30\nx", "$").text == "US$30\nx"
+    assert lines_matching("Phone support\n1\n2\n3\n4\niPhone 16", "phone").text == "Phone support\n1\n2\n3\n4\niPhone 16"
+}
+
+test "the controls of a refused name are listed, not the words around them" {
+    let page = "Address\nAddress 2\n1\n2\n[3 button \"Add\"]\n4\n5\n6\n[7 button \"Add\"]"
+    assert lines_of_controls_named(page, "Add").text == "1\n2\n[3 button \"Add\"]\n4\n5\n6\n[7 button \"Add\"]"
+    assert lines_of_controls_named("[1 link \"Home | Acme\"]\nHome\n[2 link \"Home | Acme\"]", "Home | Acme").total == 2
+    assert lines_of_controls_named("Total\n[1 button \"Add  it\"] [2 button \"Add it\"]".replace("  ", " "), "Add  it").text.contains("[2 button")
+    assert lines_of_controls_named("[1 link \"Add one\"]\n[2 link \"Add two\"]", "Add").total == 2
+}
+
+test "find stops at a limit and counts the rest" {
+    let page = ""
+    for i in 0..400 {
+        page.push("Price $i of a long list of things to buy\n")
+    }
+    let found = lines_matching(page, "price")
+    assert found.total == 400 && found.shown > 50 && found.shown < 200 && found.text.len() <= MAX_FOUND_BYTES + 200
+    assert found.report("price").contains("of 400 lines")
+}

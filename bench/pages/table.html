@@ -1,0 +1,4 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Ledger</title><style>body{font:14px system-ui}td,th{padding:4px 10px;border-bottom:1px solid #ddd}</style></head>
+<body><h1>Ledger</h1><button id="b">Refresh totals</button><p id="t">Total not computed</p><table><thead><tr><th>Id<th>Account<th>City<th>Amount<th></tr></thead><tbody id="r"></tbody></table>
+<script>const c=['Oslo','Lima','Pune','Kyoto','Porto','Quito'];document.getElementById('r').innerHTML=Array.from({length:5000},(_,i)=>`<tr><td>${i+1}</td><td>Account ${1000+i}</td><td>${c[i%6]}</td><td>${(i*37%9973)/100}</td><td><a href="#a${i}">Open</a></td></tr>`).join('');
+document.getElementById('b').onclick=()=>requestAnimationFrame(()=>requestAnimationFrame(()=>{document.getElementById('t').textContent='Total 249325.00'}));</script></body></html>

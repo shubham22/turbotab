@@ -1,0 +1,356 @@
+/// The page-side rules that tell visible text from text hidden from people.
+namespace turbotab
+
+/// JavaScript that decides what a person can see on a page, so hidden text never reaches the
+/// model. It runs inside `PAGE_AGENT_SCRIPT`, which defines the DOM functions it uses.
+pub const VISIBLE_TEXT_SCRIPT: str = r##"
+  const CLEAR = 'rgba(0, 0, 0, 0)';
+  // Adds up a CSS length such as `50%` or `calc(50% - 10px)`, in pixels of `size`.
+  const lengthIn = (css, size) => { let sum = 0; for (const m of css.matchAll(/([-+]?)\s*([\d.]+)(px|%)?/g)) sum += (m[1] === '-' ? -1 : 1) * m[2] * (m[3] === '%' ? size / 100 : 1); return sum; };
+  const px = css => parseFloat(css) || 0;
+  const partsOf = css => css.trim().match(/calc\([^()]*\)|[^\s]+/g) || [];
+  // The smallest rectangle around a clip shape, as [left, top, right, bottom]. Null means a shape TurboTab does not know.
+  const shapeBounds = (shape, w, h) => {
+    const m = /^(inset|circle|ellipse|polygon)\((.*)\)$/.exec(shape); if (!m) return null;
+    const [size, at] = m[2].split(/(?:^| )at /);
+    if (m[1] === 'inset') { const [t, r = t, b = t, l = r] = partsOf(size.split(' round')[0]); return [lengthIn(l, w), lengthIn(t, h), w - lengthIn(r, w), h - lengthIn(b, h)]; }
+    if (m[1] === 'polygon') {
+      const points = m[2].replace(/^(evenodd|nonzero),/, '').split(',').map(p => { const [x, y = '0'] = partsOf(p); return [lengthIn(x, w), lengthIn(y, h)]; }), xs = points.map(p => p[0]), ys = points.map(p => p[1]);
+      const area = points.reduce((sum, p, i) => { const q = points[(i + 1) % points.length]; return sum + p[0] * q[1] - q[0] * p[1]; }, 0) / 2;
+      return Math.abs(area) < 4 ? [0, 0, 0, 0] : [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+    }
+    const [x, y = '50%'] = partsOf(at || '50% 50%'), cx = lengthIn(x, w), cy = lengthIn(y, h), radii = partsOf(size);
+    if (!radii.length || !radii.every(r => /\d/.test(r))) return null;
+    const rx = lengthIn(radii[0], m[1] === 'circle' ? Math.hypot(w, h) / Math.SQRT2 : w), ry = m[1] === 'circle' ? rx : lengthIn(radii[1], h);
+    return [cx - rx, cy - ry, cx + rx, cy + ry];
+  };
+  // Whether a clip or a mask leaves nothing of a box. `n` is null for the box of a pseudo-element.
+  const isClippedAway = (n, cs, r) => {
+    const mask = cs.maskImage, shape = cs.clipPath;
+    if (mask !== 'none' && !mask.includes('url(')) { const m = colorsIn(mask); if (m.length && m.every(c => c[3] < 0.05)) return true; }
+    if (cs.clip !== 'auto' && /absolute|fixed/.test(cs.position)) { const [t, right, b, l] = (/\((.*)\)/.exec(cs.clip) || ['', ''])[1].split(',').map(parseFloat); if (right - l < 2 || b - t < 2) return true; }
+    if (shape === 'none') return false;
+    const w = n && n.offsetWidth || r.width, h = n && n.offsetHeight || r.height, b = shapeBounds(shape, w, h);
+    return !!b && (Math.min(b[2], w) - Math.max(b[0], 0) < 4 || Math.min(b[3], h) - Math.max(b[1], 0) < 4);
+  };
+
+  const isFilteredAway = cs => cs.filter !== 'none' && /opacity\(0(\.0\d*)?%?\)/.test(cs.filter);
+
+  // Colours are [red, green, blue, alpha]. A canvas translates the forms that are not rgb().
+  const COLOR = /(?:rgba?|hsla?|color|oklab|oklch|lab|lch)\([^()]*\)/g, colors = new Map();
+  let paper = null;
+  const colorOf = css => {
+    let c = colors.get(css); if (c) return c;
+    const m = /^rgba?\(([\d.]+), ([\d.]+), ([\d.]+)(?:, ([\d.]+))?\)$/.exec(css);
+    if (m) c = [+m[1], +m[2], +m[3], m[4] === undefined ? 1 : +m[4]];
+    else {
+      paper ||= new OffscreenCanvas(1, 1).getContext('2d', { willReadFrequently: true });
+      paper.clearRect(0, 0, 1, 1); paper.fillStyle = css; paper.fillRect(0, 0, 1, 1);
+      const d = paper.getImageData(0, 0, 1, 1).data; c = [d[0], d[1], d[2], d[3] / 255];
+    }
+    if (colors.size > 500) colors.clear();
+    colors.set(css, c);
+    return c;
+  };
+  const colorsIn = css => (css.match(COLOR) || []).map(colorOf);
+  const over = (top, under) => [0, 1, 2].map(i => top[i] * top[3] + under[i] * (1 - top[3])).concat(1);
+  // The colours behind a text after a box painted over `under`. A gradient gives several, a picture gives null, which means unknown.
+  const paintOver = (image, color, under) => {
+    if (color === CLEAR && image === 'none') return under;
+    if (image.includes('url(')) return null;
+    const flat = colorOf(color), base = flat[3] === 1 ? [flat] : flat[3] && under ? under.map(u => over(flat, u)) : under;
+    if (image === 'none') return base;
+    const stops = colorsIn(image);
+    return base ? base.concat(stops.flatMap(s => base.slice(0, 4).map(u => over(s, u)))) : null;
+  };
+  // A shadow makes text readable only when it lies close to the letters and is not smeared out.
+  const isNearShadow = css => { const m = /(-?[\d.]+)px (-?[\d.]+)px ([\d.]+)px/.exec(css); return !!m && Math.abs(m[1]) <= 100 && Math.abs(m[2]) <= 100 && m[3] <= 40; };
+  // The colours a text is drawn with, from its fill, outline, shadow and clipped background. Null means a pattern or picture.
+  const inksOf = (cs, drawn) => {
+    const inks = [], add = (c, k) => { if (c[3] * k >= 0.05) inks.push([c[0], c[1], c[2], c[3] * k]); };
+    if (drawn) {
+      for (const [css, k] of [[cs.fill, cs.fillOpacity], [cs.stroke, cs.strokeOpacity]]) { if (css.startsWith('url')) return null; if (css !== 'none') add(colorOf(css), +k); }
+      return inks;
+    }
+    add(colorOf(cs.webkitTextFillColor), 1);
+    if (cs.webkitTextStrokeWidth !== '0px') add(colorOf(cs.webkitTextStrokeColor), 1);
+    if (cs.textShadow !== 'none') for (const s of cs.textShadow.split(/,(?![^(]*\))/)) if (isNearShadow(s)) add(colorsIn(s)[0] || [0, 0, 0, 0], 1);
+    if (cs.webkitBackgroundClip === 'text') { if (cs.backgroundImage.includes('url(')) return null; for (const c of colorsIn(cs.backgroundColor + cs.backgroundImage)) add(c, 1); }
+    return inks;
+  };
+  const stands = (ink, under) => { const c = ink[3] === 1 ? ink : over(ink, under); return Math.abs(c[0] - under[0]) > 8 || Math.abs(c[1] - under[1]) > 8 || Math.abs(c[2] - under[2]) > 8; };
+  const isReadable = (inks, bg) => !inks || inks.length > 0 && (!bg || inks.some(i => bg.some(u => stands(i, u))));
+
+  // Where `translate`, `rotate`, `scale` and `transform` take the box `b`.
+  const transformedBox = (b, cs) => {
+    const { translate, rotate, scale, transform } = cs, steps = [];
+    if (translate !== 'none') { const [x, y = '0'] = partsOf(translate); steps.push(`translate(${lengthIn(x, b.width)}px,${lengthIn(y, b.height)}px)`); }
+    if (rotate !== 'none') { const axis = partsOf(rotate), angle = axis.pop(); steps.push(`rotate3d(${{ x: '1,0,0', y: '0,1,0' }[axis] || axis.join() || '0,0,1'},${angle})`); }
+    if (scale !== 'none') { const [x, y = x] = partsOf(scale); steps.push(`scale(${x},${y})`); }
+    if (transform !== 'none') steps.push(transform);
+    if (!steps.length) return b;
+    const m = new DOMMatrix(steps.join(' ')), [x, y] = partsOf(cs.transformOrigin).map(parseFloat);
+    const corners = [[0, 0], [b.width, 0], [0, b.height], [b.width, b.height]].map(p => m.transformPoint({ x: p[0] - x, y: p[1] - y })), xs = corners.map(p => p.x), ys = corners.map(p => p.y);
+    return new DOMRect(b.left + x + Math.min(...xs), b.top + y + Math.min(...ys), Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys));
+  };
+
+  // The size of the box of a pseudo-element before zoom and transforms.
+  const pseudoSize = (n, ps) => {
+    const edges = (...sides) => ps.boxSizing === 'border-box' ? 0 : sides.reduce((sum, s) => sum + px(ps['padding' + s]) + px(ps['border' + s + 'Width']), 0);
+    return { width: ps.width === 'auto' ? n.offsetWidth || 0 : px(ps.width) + edges('Left', 'Right'), height: ps.height === 'auto' ? n.offsetHeight || 0 : px(ps.height) + edges('Top', 'Bottom') };
+  };
+  // Where a pseudo-element draws its box, which Chrome does not tell. One in the flow stands at the start of `n`, or at its end if it comes `last`,
+  // as long as `isPlaceKnown`.
+  const pseudoBox = (n, ps, last) => {
+    const around = rectOf(n), { width, height } = pseudoSize(n, ps), fixed = ps.position === 'fixed';
+    let corner = around, left = px(ps.marginLeft), top;
+    if (fixed || ps.position === 'absolute') {
+      let p = n; for (let s; p && (typeOf(p) !== 1 || !holdsFixed(s = getComputedStyle(p)) && (fixed || s.position === 'static')); ) p = upOf(p);
+      corner = p ? rectOf(p) : fixed ? { left: 0, top: 0 } : rectOf(rootEl(docOf(n)));
+      left += px(ps.left) + (p ? p.clientLeft : 0); top = px(ps.top) + px(ps.marginTop) + (p ? p.clientTop : 0);
+    } else {
+      const own = getComputedStyle(n); left += px(own.borderLeftWidth) + px(own.paddingLeft);
+      top = last ? n.offsetHeight - px(own.borderBottomWidth) - px(own.paddingBottom) - height : px(own.borderTopWidth) + px(own.paddingTop);
+      if (ps.position === 'relative') { left += px(ps.left); top += px(ps.top); }
+    }
+    const b = transformedBox(new DOMRect(left, top, width, height), ps), across = n.offsetWidth ? around.width / n.offsetWidth : 1, down = n.offsetHeight ? around.height / n.offsetHeight : 1;
+    return new DOMRect(corner.left + b.left * across, corner.top + b.top * down, b.width * across, b.height * down);
+  };
+  // Whether `pseudoBox` finds the exact place. Flex and grid boxes, and some other layouts, can put a pseudo-element anywhere in `n`.
+  const isPlaceKnown = (n, ps) => {
+    if (/absolute|fixed/.test(ps.position)) return true;
+    const own = getComputedStyle(n);
+    return /^(block|flow-root|list-item|table)$/.test(ps.display) && ps.float === 'none' && !px(ps.marginTop) && /block|flow-root|list-item|table-c/.test(own.display) && own.direction === 'ltr' && own.writingMode === 'horizontal-tb';
+  };
+
+  const PICTURE = /^(img|picture|video|canvas|svg|iframe|object|embed)$/;
+  // Every painted box `n` of a document, for text that has the colour of its own background. `within` means that the layer lies
+  // inside of `n`, so the text of `n` can stand on it. `clip` is the innermost box that cuts the layer off. A layer with a `size` stands
+  // somewhere in `r`.
+  const EVERYWHERE = { top: -1e6, bottom: 1e6 };
+  const paintedLayers = doc => {
+    const out = [], height = viewOf(doc).innerHeight;
+    // What the boxes around the box at hand mean for it. `stays` is the stretch of the page on which it keeps its place in the window
+    // while the page scrolls, and `loose` is the `clip` for boxes with `position: absolute`.
+    let at = { stays: null, clip: null, loose: null };
+    const PINNED = { stays: EVERYWHERE, clip: null, loose: null };
+    const add = (n, r, image, color, within, size) => {
+      if (!(r.width > 0 && r.height > 0) || image === 'none' && color === CLEAR) return;
+      // A layer that fills the window lies behind everything that scrolls past it.
+      const { stays, clip } = at;
+      if (stays && (stays === EVERYWHERE ? r.top <= 4 && r.top + r.height >= height - 4 : r.height >= height - 4)) { const top = Math.min(r.top, stays.top); r = new DOMRect(r.left, top, r.width, Math.max(r.top + r.height, stays.bottom) - top); }
+      out.push({ n, r, image, color, within, clip, size });
+    };
+    const grown = (r, x, y, by) => ({ left: r.left + x - by, top: r.top + y - by, width: r.width + 2 * by, height: r.height + 2 * by });
+    const addPseudo = (n, part) => {
+      const ps = getComputedStyle(n, part); if (ps.content === 'none' || ps.content === 'normal' || ps.backgroundImage === 'none' && ps.backgroundColor === CLEAR || +ps.opacity < 0.1 || ps.visibility !== 'visible') return;
+      // An inline one paints only behind its own content.
+      if (/^(none|contents|inline)$/.test(ps.display)) return;
+      if (isClippedAway(null, ps, pseudoSize(n, ps)) || isFilteredAway(ps)) return;
+      const own = at, around = rectOf(n), box = pseudoBox(n, ps, part === '::after'); if (ps.position === 'fixed' && isPinned(n)) at = PINNED;
+      if (isPlaceKnown(n, ps)) add(n, box, ps.backgroundImage, ps.backgroundColor, true);
+      else if (box.left <= around.right && box.right >= around.left && box.top <= around.bottom && box.bottom >= around.top) add(n, around, ps.backgroundImage, ps.backgroundColor, true, box);
+      at = own;
+    };
+    const visit = (host, alpha) => {
+      const around = at;
+      for (let n = firstChild(host); n; n = nextSibling(n)) {
+        if (typeOf(n) !== 1) continue;
+        const tag = tagOf(n), picture = PICTURE.test(tag); if (!picture && SKIP.has(tag)) continue;
+        const cs = getComputedStyle(n), a = alpha * cs.opacity, skips = skipsContent(n, cs); if (cs.display === 'none' || a < 0.1) continue;
+        const place = cs.position, stays = place === 'sticky' && typeOf(host) === 1 ? rectOf(host) : around.stays;
+        at = place === 'fixed' && isPinned(upOf(n)) ? PINNED : { stays, clip: /absolute|fixed/.test(place) ? around.loose : around.clip, loose: around.loose };
+        if (cs.visibility === 'visible') {
+          const r = rectOf(n); add(n, r, picture && !skips ? 'url(' : cs.backgroundImage, cs.backgroundColor);
+          if (cs.boxShadow !== 'none') for (const s of cs.boxShadow.split(/,(?![^(]*\))/)) {
+            const m = /(-?[\d.]+)px (-?[\d.]+)px [\d.]+px (-?[\d.]+)px( inset)?/.exec(s), color = (s.match(COLOR) || [CLEAR])[0]; if (!m) continue;
+            if (!m[4]) { if (+m[3] > 20) add(n, grown(r, +m[1], +m[2], +m[3]), 'none', color); }
+            else if (2 * m[3] >= Math.min(r.width, r.height)) add(n, r, 'none', color, true);
+          }
+          if (!skips) { addPseudo(n, '::before'); addPseudo(n, '::after'); }
+        }
+        if (picture || skips) continue;
+        const cuts = cs.overflowY !== 'visible' && tag !== 'body' && tag !== 'html', clip = cuts ? { n, r: rectOf(n), up: at.clip } : at.clip;
+        at = { stays: cuts && isPane(cs) ? null : at.stays, clip, loose: place !== 'static' || holdsFixed(cs) ? clip : at.loose };
+        const s = shadowOf(n); if (s) visit(s, a);
+        visit(n, a);
+      }
+      at = around;
+    };
+    visit(doc, 1); return { all: out, bands: new Map(), known: new Map() };
+  };
+  const BAND = 400, TALL = 20;
+  // The layers on which a text with these inks can be read, by the 400 pixel bands they touch, so 5,000 texts stay fast.
+  const layerBands = (layers, inks, bg) => {
+    const key = JSON.stringify([inks, bg]); let b = layers.bands.get(key); if (b) return b;
+    b = { tall: [], at: new Map() };
+    for (const l of layers.all) {
+      if (!isReadable(inks, paintOver(l.image, l.color, bg))) continue;
+      const first = Math.floor(l.r.top / BAND), last = Math.floor((l.r.top + l.r.height) / BAND);
+      if (last - first > TALL) b.tall.push(l); else for (let i = first; i <= last; i++) { if (!b.at.has(i)) b.at.set(i, []); b.at.get(i).push(l); }
+    }
+    layers.bands.set(key, b); return b;
+  };
+  // Text in the colour of its background is still visible over a picture or another layer, as in most page headers.
+  const liesOnLayer = (text, n, inks, c, layers) => {
+    const t = textBox(text), y = t.top + t.height / 2, bands = layerBands(layers, inks, c.bg);
+    const holds = (r, s) => r.top <= s.top && r.top + r.height >= s.bottom && s.xs.some(x => r.left <= x && r.left + r.width >= x);
+    let spot = { top: y, bottom: y, xs: [t.left + 2, t.left + t.width / 2] }, ground = c.ground;
+    // From the text outwards. The layers inside a pane scroll along with the text, and the others stay where they are.
+    for (let pane = c.pane, inner = null; ; inner = pane, pane = pane.up) {
+      // The opaque box around the text hides every layer that is not inside of it.
+      const covers = !!ground && holds(rectOf(ground), spot);
+      const isCutOff = l => { for (let k = l.clip; k && !inside(k.n, n); k = k.up) if (!holds(k.r, spot)) return true; return false; };
+      const isBehind = l => holds(l.r, spot) && (!l.size || l.size.width >= t.width / 2 && l.size.height >= t.height / 2) && (l.within || !inside(l.n, n)) && (!inner || !inside(inner.n, l.n)) && (!pane || inside(pane.n, l.n)) && (!covers || inside(ground, l.n)) && !isCutOff(l)
+        && (l.drawn ??= isDrawn(l.n, layers.known));
+      if (bands.tall.some(isBehind) || (bands.at.get(Math.floor(spot.top / BAND)) || []).some(isBehind)) return true;
+      if (!pane || ground === pane.n || covers && inside(pane.n, ground)) return false;
+      if (ground && inside(pane.n, ground)) ground = null;
+      // A text that is out of view now can be scrolled to any place in the pane.
+      const b = rectOf(pane.n); if (!holds(b, spot)) spot = { top: b.top + 4, bottom: b.bottom - 4, xs: spot.xs.map(x => Math.min(Math.max(x, b.left + 2), b.right - 2)) };
+    }
+  };
+  // The first text directly inside an element that is more than white space.
+  const firstText = n => {
+    const hasWords = c => typeOf(c) === 3 && /\S/.test(valueOf(c));
+    if (tagOf(n) === 'slot') for (const c of slotted(n, { flatten: true })) if (hasWords(c)) return c;
+    for (let c = firstChild(shadowOf(n) || n); c; c = nextSibling(c)) if (hasWords(c)) return c;
+    return null;
+  };
+  // Effects that turn text into another colour than its style says.
+  const isRecolored = n => { for (; n && typeOf(n) === 1; n = parentOf(n)) { const cs = getComputedStyle(n); const f = cs.filter; if (/difference|exclusion/.test(cs.mixBlendMode) || f !== 'none' && (/invert|brightness/.test(f) || (f.match(/drop-shadow\((?:[^()]|\([^()]*\))*\)/g) || []).some(isNearShadow))) return true; } return false; };
+  // Whether `text`, which stands directly inside an element, has the colour of what lies behind it. `layersOf` collects painted boxes on demand.
+  const isCamouflaged = (n, text, cs, c, layersOf) => {
+    if (!c.drawn && isReadable([colorOf(cs.webkitTextFillColor)].filter(i => i[3] >= 0.05), c.bg)) return false;
+    const inks = inksOf(cs, c.drawn);
+    return !isReadable(inks, c.bg) && (!inks.length || !liesOnLayer(text, n, inks, c, layersOf(docOf(n))) && !isRecolored(n));
+  };
+
+  const textBox = text => { const range = docOf(text).createRange(); range.selectNodeContents(text); return range.getBoundingClientRect(); };
+  // How far left a box may end and still be reached. Pages that run from right to left scroll that way.
+  const leftEdge = cs => cs.direction === 'rtl' ? -1500 : 0;
+  // Text can spill out of a flat box and still be seen, and a wide box can hold its text far off the side. Both get measured.
+  const hasVisibleSize = (text, around) => {
+    const p = parentOf(text); if (!p || typeOf(p) !== 1) return true;
+    // The box of a `details` tells nothing about its text, which stands in a box of its own.
+    const b = rectOf(p); if (b.height >= 4 && b.width >= 4 && b.left + around.side >= 0 && tagOf(p) !== 'details') return true;
+    const t = textBox(text); return t.height >= 4 && t.width >= 1 && t.right + around.side > leftEdge(getComputedStyle(p)) && t.bottom + around.up > 0;
+  };
+  // Whether an indent pushes a text off the page or out of the box that cuts it off.
+  const isIndentedAway = (text, cs) => {
+    if (cs.textIndent === '0px') return false;
+    const t = textBox(text); if (t.right <= 0) return true;
+    for (let p = parentOf(text), i = 0; p && typeOf(p) === 1 && i < 4; p = parentOf(p), i++) { const r = rectOf(p); if (getComputedStyle(p).overflowX !== 'visible' && (t.left >= r.right || t.right <= r.left)) return true; }
+    return false;
+  };
+  // Whether a person can scroll what is in a box.
+  const isPane = cs => /auto|scroll/.test(cs.overflowY);
+  const holdsFixed = cs => cs.transform !== 'none' || cs.filter !== 'none' || cs.perspective !== 'none' || /layout|paint|strict|content/.test(cs.contain);
+  // Whether a fixed box in `p` keeps its place in the window. A transformed box around it makes it an ordinary box.
+  const isPinned = p => { for (; p; p = upOf(p)) if (typeOf(p) === 1 && holdsFixed(getComputedStyle(p))) return false; return true; };
+  // Whether a fixed box lies outside the window, where no scrolling brings it back.
+  const isPinnedOutside = (n, r) => { const w = viewOf(docOf(n)); return (r.left >= w.innerWidth || r.top >= w.innerHeight) && isPinned(upOf(n)); };
+  // How far a box hides its content, because it is collapsed, clipped to a dot or off the page. 0 shows it,
+  // 1 lets positioned boxes out, 2 lets only fixed ones out and 3 nothing. Cookie banners often sit in such boxes.
+  const hidingLevel = (n, r, cs, tag, around) => {
+    const display = cs.display; if (display === 'none') return 3;
+    const place = cs.position, sized = r.width > 0 && r.height > 0, loose = place === 'absolute' || place === 'fixed';
+    // Overflow on the root and the body belongs to the window, not to them.
+    const clips = tag !== 'html' && tag !== 'body' && (sized || display !== 'contents' && tag !== 'iframe') && (r.width < 5 && cs.overflowX !== 'visible' || r.height < 5 && cs.overflowY !== 'visible');
+    const up = place === 'fixed' ? 0 : around.up, side = place === 'fixed' ? 0 : around.side;
+    // A carousel moves a box off the page while the slides that stick out of it are in view.
+    const away = sized && (r.right + side <= 0 && Math.max(r.right, r.left + scrollWidthOf(n)) + side <= leftEdge(cs)
+      || r.bottom + up <= 0 && r.top + scrollHeightOf(n) + up <= 0 || loose && r.left > innerWidth + 5000 || place === 'fixed' && isPinnedOutside(n, r));
+    return !clips && !away ? 0 : holdsFixed(cs) ? 3 : place === 'static' ? 1 : 2;
+  };
+  // An element that is transparent now but fades in is about to be seen.
+  const isFadingIn = n => animationsOf(n).some(a => a.effect && a.effect.getKeyframes().some(k => +k.opacity > 0.05));
+
+  // Whether Chrome draws a document that sets no colours on dark paper.
+  const isDarkDocument = d => {
+    const root = rootEl(d), meta = docQuery(d, 'meta[name="color-scheme" i]'), own = root ? getComputedStyle(root).colorScheme : 'normal', scheme = own === 'normal' && meta ? attr(meta, 'content') || '' : own;
+    return /dark/.test(scheme) && (!/light/.test(scheme) || matchMedia('(prefers-color-scheme: dark)').matches);
+  };
+  const WHITE = [[255, 255, 255, 1]], DARK_PAPER = [[18, 18, 18, 1]];
+  // What lies behind this document. A cross-origin frame is told by the page around it, and until then it is unknown.
+  let backdrop = window === window.top ? WHITE : null;
+  const paperOf = (d, behind) => isDarkDocument(d) ? DARK_PAPER : behind;
+  // Chrome gives a light frame in a dark page white paper of its own. Other frames show what lies behind them.
+  const frameBackdrop = (d, bg) => isDarkDocument(d) ? WHITE : bg;
+  const TOP_LAYER = CSS.supports('selector(:popover-open)') ? ':modal,:popover-open' : ':modal';
+  // How much a transform shrinks what is inside, in the direction it shrinks most. A turned box keeps its size.
+  const shrinkOf = cs => {
+    const m = cs.transform === 'none' ? null : cs.transform.slice(cs.transform.indexOf('(') + 1, -1).split(',').map(Number), flat = m && m.length === 6;
+    const own = m ? Math.min(Math.hypot(m[0], m[1]), flat ? Math.hypot(m[2], m[3]) : Math.hypot(m[4], m[5])) : 1;
+    return cs.scale === 'none' ? own : own * Math.min(...cs.scale.split(' ').slice(0, 2).map(v => Math.abs(parseFloat(v))));
+  };
+
+  // What the boxes around an element mean for it. `muted` hides everything inside, `own` only the text directly in the
+  // parent, because a child can set its own colour, size or visibility. `cut` is a hiding level, `alpha` the opacity so
+  // far, `scale` and `blur` the size and the blur so far, `dy` the frame's offset from the top document, `up` and `side`
+  // how far the page and the panes around are scrolled, `pane` is the innermost box that scrolls, `ground` the innermost box
+  // with an opaque colour, `drawn` is true inside a drawing, and `skips` means that the box itself keeps its content from being
+  // drawn. With `pseudo`, `r` and `cs` belong to a box that `n` draws around its content, and `pseudo` is the size of that box
+  // before zoom and transforms.
+  const pageSurroundings = d => ({ muted: false, own: false, pointer: false, bg: paperOf(d, backdrop), row: false, dy: 0, alpha: 1, cut: 0, scale: 1, blur: 0, up: viewOf(d).scrollY, side: viewOf(d).scrollX, pane: null, ground: null, drawn: false, skips: false });
+  const enterBox = (n, tag, r, cs, around, pseudo) => {
+    if (cs.display === 'contents') return { ...around };
+    const c = { ...around }, onTop = !pseudo && (tag === 'dialog' || hasAttr(n, 'popover')) && matches(n, TOP_LAYER), opacity = cs.opacity, filter = cs.filter, image = cs.backgroundImage, color = cs.backgroundColor;
+    if (onTop) { c.muted = false; c.alpha = c.scale = 1; c.cut = c.blur = 0; c.ground = null; }
+    if (onTop || cs.position === 'fixed') c.pane = null;
+    if (c.cut && c.cut < 3) c.cut = cs.position === 'fixed' || c.cut === 1 && cs.position === 'absolute' ? 0 : holdsFixed(cs) ? 3 : cs.position === 'static' ? c.cut : 2;
+    c.cut = Math.max(c.cut, hidingLevel(n, r, cs, tag, c)); c.skips = skipsContent(n, cs);
+    if (opacity !== '1' && (+opacity > 0.05 || pseudo || !isFadingIn(n))) c.alpha *= +opacity;
+    if (isClippedAway(pseudo ? null : n, cs, pseudo || r) || isFilteredAway(cs)) c.muted = true;
+    if (filter !== 'none') { const m = /blur\(([\d.]+)px\)/.exec(filter); if (m) c.blur = Math.max(c.blur, m[1] * c.scale); }
+    if (onTop) { const b = getComputedStyle(n, '::backdrop'); c.bg = paintOver(b.backgroundImage, b.backgroundColor, c.bg); }
+    if ((image !== 'none' || color !== CLEAR) && cs.webkitBackgroundClip !== 'text') { c.bg = paintOver(image, color, c.bg); if (!pseudo && tag !== 'body' && tag !== 'html' && colorOf(color)[3] === 1) c.ground = n; }
+    if (cs.transform !== 'none' || cs.scale !== 'none') c.scale *= shrinkOf(cs);
+    if (cs.zoom !== '1') c.scale *= +cs.zoom;
+    // Reading a scroll position makes Chrome lay out sections it had skipped, so only boxes that can scroll are asked.
+    if (!pseudo && cs.overflowY !== 'visible' && n !== scrollerOf(docOf(n))) { c.up += scrollTopOf(n); c.side += scrollLeftOf(n); if (isPane(cs)) c.pane = { n, up: c.pane }; }
+    return c;
+  };
+  // Whether a box keeps its content from being drawn. Chrome ignores this on HTML boxes that cannot contain their size.
+  const skipsContent = (n, cs) => cs.contentVisibility === 'hidden' && !(spaceOf(n) === HTML_SPACE && !PICTURE.test(tagOf(n)) && /^(contents|inline( list-item)?|ruby(-text)?|(inline-)?table|table-(row|.*-group))$/.test(cs.display));
+  // A `details` draws all but its summary in a box, which is a pseudo-element. A page can restyle it and even show it although the
+  // element is closed, as sidebars do that only fold on phones. Chrome before 131 has no such box.
+  const HAS_DETAILS_BOX = CSS.supports('selector(::details-content)'), detailsBoxStyle = n => getComputedStyle(n, HAS_DETAILS_BOX ? '::details-content' : null);
+  const summaryOf = n => { for (let e = firstChild(n); e; e = nextSibling(e)) if (typeOf(e) === 1 && tagOf(e) === 'summary') return e; return null; };
+  const enterDetailsBox = (n, cs, c) => {
+    if (HAS_DETAILS_BOX ? skipsContent(n, cs) : !hasAttr(n, 'open')) return { ...c, cut: 3 };
+    if (!HAS_DETAILS_BOX) return { ...c };
+    return enterBox(n, 'details', pseudoBox(n, cs), cs, c, pseudoSize(n, cs));
+  };
+  // What `n` means for its child, where `c` holds the surroundings inside the box of `n`.
+  const enterContent = (n, child, c) => c.skips ? { ...c, cut: 3 } : tagOf(n) === 'details' && child !== summaryOf(n) ? enterDetailsBox(n, detailsBoxStyle(n), c) : c;
+  // The surroundings of an element, collected from the page root down to its parent. `known` keeps them for the next call.
+  const surroundingsOf = (el, known = new Map()) => {
+    const chain = [el]; let p = upOf(el);
+    for (; p && !known.has(p); p = upOf(p)) chain.push(p);
+    let c = p ? known.get(p) : pageSurroundings(docOf(el));
+    // From the outside in, `p` is the parent of `n`.
+    for (const n of chain.reverse()) {
+      if (p && typeOf(p) === 1) c = enterContent(p, n, c);
+      if (n === el) break;
+      if (typeOf(n) === 1) c = enterBox(n, tagOf(n), rectOf(n), getComputedStyle(n), c);
+      known.set(p = n, c);
+    }
+    return c;
+  };
+  // Whether the boxes around an element and its own let a person see it, whatever its size.
+  const isDrawn = (el, known) => { const c = enterBox(el, tagOf(el), rectOf(el), getComputedStyle(el), surroundingsOf(el, known)); return !c.muted && !c.cut && c.alpha >= 0.05; };
+  const isShown = el => { const r = rectOf(el); return r.width >= 4 && r.height >= 4 && getComputedStyle(el).visibility === 'visible' && isDrawn(el); };
+"##
+
+/// The page agent with its visibility rules, ready to run in a page. `channel` is the random name
+/// it shares with the timer probe.
+pub fn page_agent_source(channel: str) -> str {
+    PAGE_AGENT_SCRIPT.replace("//__VISIBLE_TEXT_SCRIPT__", VISIBLE_TEXT_SCRIPT).replace("__TURBOTAB_CHANNEL__", channel)
+}
+
+test "the page agent holds its visibility rules and channel" {
+    let source = page_agent_source("abc")
+    assert source.contains("const isCamouflaged") && source.contains("const channel = 'abc'")
+    assert !source.contains("__VISIBLE_TEXT_SCRIPT__") && !source.contains("__TURBOTAB_CHANNEL__")
+}

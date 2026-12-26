@@ -1,0 +1,12 @@
+{
+  "name": "turbotab",
+  "description": "A fast, locked-down browser for AI agents. It drives headless Chrome over MCP.",
+  "keywords": ["browser", "mcp", "mcp-server", "ai-agents", "headless-chrome"],
+  "homepage": "https://github.com/shubham22/turbotab",
+  "bugs": "https://github.com/shubham22/turbotab/issues",
+  "repository": { "type": "git", "url": "git+https://github.com/shubham22/turbotab.git" },
+  "license": "MIT",
+  "os": ["darwin", "linux"],
+  "cpu": ["arm64", "x64"],
+  "bin": { "turbotab": "start_turbotab.sh" }
+}

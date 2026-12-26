@@ -1,0 +1,363 @@
+/// What TurboTab remembers about one browser tab, updated only from Chrome's events.
+namespace turbotab
+
+/// Where a tab's main document is in its life.
+@derive(Copy, Eq, Show)
+pub enum DocumentPhase {
+    /// A new document was asked for, or is still being parsed.
+    Loading
+    Ready
+}
+
+/// A request that can still change what the page shows.
+pub struct RunningRequest {
+    id: str
+    started_at: u64
+    same_site: bool
+    is_document: bool
+    /// Whether the document is the page itself and not a frame in it.
+    is_page: bool
+    /// Whether the page loads another page ahead of a click.
+    is_prefetch: bool
+}
+
+/// One document TurboTab can read: the main frame, or a cross-origin frame inside it.
+pub struct PageFrame {
+    /// Chrome's frame id. A tab's target id is also its main frame's id.
+    pub frame_id: str
+    pub session: CdpSessionId
+    /// The isolated JavaScript world TurboTab runs in, once it is known for the current document.
+    pub world: Option<u64>
+    /// Index of the frame that contains this one. The main frame contains itself.
+    pub parent: u64
+}
+
+/// Which frame gave out the control numbers from `first` to `last`.
+pub struct ControlNumberRange {
+    first: u64
+    last: u64
+    frame_id: str
+}
+
+/// One open tab.
+pub struct PageTab {
+    /// The number the model uses for this tab. Never reused.
+    pub number: u64
+    pub url: str
+    pub title: str
+    pub phase: DocumentPhase
+    /// When the current document replaced the one before.
+    priv document_began_at: u64
+    /// Frame 0 is the main frame.
+    pub frames: Vec<PageFrame>
+    pub requests: Vec<RunningRequest>
+    pub control_ranges: Vec<ControlNumberRange>
+    /// Chrome's id of the cross-origin frame the last step acted in. Empty for the main document.
+    pub acted_frame_id: str
+    /// The page text the model saw last, so later answers can show only what changed.
+    pub seen_text: str
+    /// The address that belongs to `seen_text`.
+    pub seen_url: str
+    /// What `seen_text` and `seen_url` were on the document before this one.
+    pub text_of_page_before: str
+    pub url_of_page_before: str
+    /// HTTP status of the current document, or 0 when it did not come over HTTP.
+    pub http_status: u64
+    /// Media type of the current document, such as `text/html`.
+    pub media_type: str
+    /// What `http_status` and `media_type` are for the document on the screen. They differ while the next one loads.
+    priv shown_http_status: u64
+    priv shown_media_type: str
+    /// True from the moment a response came from a forbidden private address until the page is
+    /// replaced. Nothing is read from the tab meanwhile.
+    pub reached_private_address: bool
+    /// True from the moment the page's process died until another page is opened.
+    pub crashed: bool
+}
+
+/// A tab that was just attached and shows an empty page.
+pub fn PageTab.new(number: u64, target_id: str, session: CdpSessionId) -> PageTab {
+    PageTab {
+        number,
+        url: "about:blank",
+        title: "",
+        phase: .Ready,
+        document_began_at: 0,
+        frames: [PageFrame { frame_id: target_id.clone(), session: session.clone(), world: .None, parent: 0 }],
+        requests: [],
+        control_ranges: [],
+        acted_frame_id: "",
+        seen_text: "",
+        seen_url: "",
+        text_of_page_before: "",
+        url_of_page_before: "",
+        http_status: 0,
+        media_type: "",
+        shown_http_status: 0,
+        shown_media_type: "",
+        reached_private_address: false,
+        crashed: false,
+    }
+}
+
+/// Whether `session` belongs to this tab or to a frame inside it.
+pub fn PageTab.owns_session(t: PageTab, session: CdpSessionId) -> bool {
+    t.frames.any({ f => f.session.raw == session.raw })
+}
+
+/// A network request as Chrome announces it.
+pub struct SentRequest {
+    pub id: str
+    /// Chrome's resource type, such as `Fetch` or `Document`.
+    pub kind: str
+    pub url: str
+    /// The address of the document that sent it.
+    pub asked_by: str
+    pub frame_id: str
+    /// Whether its headers mark it as a page loaded ahead of a click.
+    pub is_prefetch: bool
+}
+
+/// Records a request that can change the page. Images, fonts, media and beacons never count.
+pub fn PageTab.note_request_started(mut t: PageTab, sent: SentRequest, now: u64) {
+    let counts = match sent.kind {
+        "Document" | "XHR" | "Fetch" | "Script" | "Stylesheet" => true,
+        _ => false,
+    }
+    if !counts || t.requests.any({ r => r.id == sent.id }) {
+        return
+    }
+    let site = site_name(url_host(sent.url))
+    // A step in a frame of another site waits for that site as long as for the page's own.
+    let same_site = site == site_name(url_host(t.url)) || !t.acted_frame_id.is_empty() && site == site_name(url_host(sent.asked_by))
+    t.requests.push(RunningRequest { id: sent.id.clone(), started_at: now, same_site, is_document: sent.kind == "Document", is_page: sent.kind == "Document" && sent.frame_id == t.frames[0].frame_id, is_prefetch: sent.is_prefetch })
+}
+
+/// Forgets a request that finished or failed.
+pub fn PageTab.note_request_ended(mut t: PageTab, id: str) {
+    t.requests.retain { r => r.id != id }
+}
+
+/// Whether a request matters to the step that began at `since`. A document that the step opened does not need the
+/// pages it loads ahead. A click inside a document can need one, even one that was asked for shortly before the click.
+priv fn PageTab.matters_to_step(t: PageTab, r: RunningRequest, since: u64) -> bool {
+    if r.is_prefetch { t.document_began_at < since && r.started_at + SAME_SITE_WAIT_NS > since } else { r.started_at >= since }
+}
+
+/// How many requests that matter to the step at `since` are still worth waiting for at `now`. Requests to
+/// other sites, mostly trackers, stop counting after `other_site_ns`, the rest after `same_site_ns`.
+pub fn PageTab.awaited_requests(t: PageTab, since: u64, now: u64, same_site_ns: u64, other_site_ns: u64) -> u64 {
+    let n: u64 = 0
+    for r in t.requests {
+        let patience = if r.same_site { same_site_ns } else { other_site_ns }
+        let asked_at = if r.started_at < since { since } else { r.started_at }
+        if t.matters_to_step(r, since) && now < asked_at + patience {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Whether a document asked for since `since` has not arrived, such as a slow frame of another site.
+pub fn PageTab.has_loading_frame(t: PageTab, since: u64) -> bool {
+    t.requests.any({ r => r.is_document && r.started_at >= since })
+}
+
+/// When the tab asked for the page that it still waits for. `.None` when it waits for no page asked for since
+/// `since`. A page that arrived and still loads its frames does not count.
+pub fn PageTab.awaited_page_asked_at(t: PageTab, since: u64) -> Option<u64> {
+    if t.phase is .Loading {
+        for r in t.requests {
+            if r.is_page && r.started_at >= since {
+                return .Some(r.started_at)
+            }
+        }
+    }
+    .None
+}
+
+/// How many requests to the page's own site that began with the step at `since` have not ended. Pages loaded ahead do
+/// not count, because most steps do not need them.
+pub fn PageTab.unfinished_requests(t: PageTab, since: u64) -> u64 {
+    let n: u64 = 0
+    for r in t.requests {
+        if r.same_site && !r.is_prefetch && r.started_at >= since {
+            n += 1
+        }
+    }
+    n
+}
+
+/// How many pages that the tab loads ahead have not arrived. A click that changed nothing may still wait for one.
+pub fn PageTab.running_prefetches(t: PageTab) -> u64 {
+    let n: u64 = 0
+    for r in t.requests {
+        if r.is_prefetch {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Forgets a frame that left the page, and the frames inside it.
+pub fn PageTab.forget_frame(mut t: PageTab, frame_id: str) {
+    let gone = t.frames.len()
+    for i in 1..t.frames.len() {
+        if t.frames[i].frame_id == frame_id {
+            gone = i
+        }
+    }
+    if gone == t.frames.len() {
+        return
+    }
+    let lost_id = frame_id.clone()
+    t.frames.retain { f => f.frame_id != lost_id }
+    let orphans: Vec<str> = []
+    for i in 1..t.frames.len() {
+        if t.frames[i].parent == gone {
+            orphans.push(t.frames[i].frame_id.clone())
+        } else if t.frames[i].parent > gone {
+            t.frames[i].parent -= 1
+        }
+    }
+    for id in orphans {
+        t.forget_frame(id)
+    }
+}
+
+/// Starts over for a new main document. Old control numbers stop working.
+pub fn PageTab.reset_for_new_document(mut t: PageTab, url: str, now: u64) {
+    t.url = url.clone()
+    t.phase = .Loading
+    t.document_began_at = now
+    t.shown_http_status = t.http_status
+    t.shown_media_type = t.media_type.clone()
+    if !t.seen_text.is_empty() {
+        t.text_of_page_before = std.mem.replace(mut t.seen_text, "")
+        t.url_of_page_before = t.seen_url.clone()
+    }
+    t.control_ranges = []
+    t.acted_frame_id = ""
+    t.requests = []
+    t.crashed = false
+    t.frames.truncate(1)
+    t.frames[0].world = .None
+    if url == "about:blank" {
+        t.reached_private_address = false
+    }
+}
+
+/// Goes back to the HTTP status and media type of the document on the screen, because the next one was a file that is not downloaded.
+pub fn PageTab.forget_answer_of_file(mut t: PageTab) {
+    t.http_status = t.shown_http_status
+    t.media_type = t.shown_media_type.clone()
+}
+
+/// The index of the frame that gave out a control number.
+pub fn PageTab.frame_of_control(t: PageTab, number: u64) -> u64 {
+    for range in t.control_ranges {
+        if number >= range.first && number <= range.last {
+            for i in 0..t.frames.len() {
+                if t.frames[i].frame_id == range.frame_id {
+                    return i
+                }
+            }
+        }
+    }
+    0
+}
+
+/// The index of the frame the last step acted in, or 0 when that frame is gone.
+pub fn PageTab.acted_frame(t: PageTab) -> u64 {
+    for i in 1..t.frames.len() {
+        if t.frames[i].frame_id == t.acted_frame_id {
+            return i
+        }
+    }
+    0
+}
+
+/// Remembers the frame a step acts in, because its timers and requests are awaited too.
+pub fn PageTab.note_acted_frame(mut t: PageTab, frame: u64) {
+    t.acted_frame_id = if frame == 0 || frame >= t.frames.len() { "" } else { t.frames[frame].frame_id.clone() }
+}
+
+/// Records which frame gave out the control numbers after `before` up to `after`.
+pub fn PageTab.note_control_numbers(mut t: PageTab, frame: u64, before: u64, after: u64) {
+    if after > before {
+        t.control_ranges.push(ControlNumberRange { first: before + 1, last: after, frame_id: t.frames[frame].frame_id.clone() })
+    }
+}
+
+/// The last two labels of a host name, a cheap stand-in for its registrable domain.
+/// Only used to decide how long to wait, never for a security decision.
+priv fn site_name(host: str) -> str {
+    let last = (try host.rfind(".")).ok() ?? 0
+    if last == 0 {
+        return host.clone()
+    }
+    let head: str = host[0..last].clone()
+    match (try head.rfind(".")).ok() {
+        .Some(dot) => host[dot + 1..].clone(),
+        .None => host.clone(),
+    }
+}
+
+test "requests to other sites stop being awaited sooner" {
+    let tab = PageTab.new(1, "T", CdpSessionId { raw: "S" })
+    tab.url = "https://shop.example.com/cart"
+    tab.note_request_started(SentRequest { id: "1", kind: "Fetch", url: "https://api.example.com/items", asked_by: "https://shop.example.com/", frame_id: "F1", is_prefetch: false }, 1000)
+    tab.note_request_started(SentRequest { id: "2", kind: "Script", url: "https://tracker.net/t.js", asked_by: "https://shop.example.com/", frame_id: "F1", is_prefetch: false }, 1000)
+    tab.note_request_started(SentRequest { id: "3", kind: "Image", url: "https://shop.example.com/a.png", asked_by: "https://shop.example.com/", frame_id: "F1", is_prefetch: false }, 1000)
+    assert tab.awaited_requests(1000, 1100, 9000, 500) == 2
+    assert tab.awaited_requests(1000, 1600, 9000, 500) == 1
+    assert tab.awaited_requests(1001, 1100, 9000, 500) == 0
+    assert tab.awaited_requests(1000, 10_100, 9000, 500) == 0
+    tab.note_request_ended("1")
+    assert tab.awaited_requests(1000, 1600, 9000, 500) == 0
+}
+
+test "pages loaded ahead hold back a click but not the page that loads them" {
+    let tab = PageTab.new(1, "T", CdpSessionId { raw: "S" })
+    tab.reset_for_new_document("https://docs.example.com/", 1000)
+    tab.note_request_started(SentRequest { id: "1", kind: "Fetch", url: "https://docs.example.com/next", asked_by: "https://docs.example.com/", frame_id: "F1", is_prefetch: true }, 1100)
+    assert tab.awaited_requests(900, 1200, 9000, 500) == 0
+    assert tab.awaited_requests(1150, 1200, 9000, 500) == 1
+    assert tab.awaited_requests(1150, 10_149, 9000, 500) == 1 && tab.awaited_requests(1150, 10_150, 9000, 500) == 0
+    assert tab.awaited_requests(1100 + SAME_SITE_WAIT_NS, 1101 + SAME_SITE_WAIT_NS, 9000, 500) == 0
+    assert tab.unfinished_requests(900) == 0 && tab.running_prefetches() == 1
+}
+
+test "control numbers lead back to the frame that gave them out" {
+    let tab = PageTab.new(1, "main", CdpSessionId { raw: "S" })
+    tab.frames.push(PageFrame { frame_id: "pay", session: CdpSessionId { raw: "F" }, world: .None, parent: 0 })
+    tab.note_control_numbers(0, 0, 5)
+    tab.note_control_numbers(1, 5, 8)
+    tab.note_control_numbers(0, 8, 9)
+    assert tab.frame_of_control(5) == 0 && tab.frame_of_control(6) == 1 && tab.frame_of_control(9) == 0
+    tab.reset_for_new_document("https://example.com/next", 1000)
+    assert tab.frame_of_control(6) == 0 && tab.frames.len() == 1
+}
+
+test "forgetting a frame keeps the others attached to the right parent" {
+    let tab = PageTab.new(1, "main", CdpSessionId { raw: "S" })
+    tab.frames.push(PageFrame { frame_id: "ad", session: CdpSessionId { raw: "A" }, world: .None, parent: 0 })
+    tab.frames.push(PageFrame { frame_id: "ad-inner", session: CdpSessionId { raw: "B" }, world: .None, parent: 1 })
+    tab.frames.push(PageFrame { frame_id: "pay", session: CdpSessionId { raw: "C" }, world: .None, parent: 0 })
+    tab.frames.push(PageFrame { frame_id: "card", session: CdpSessionId { raw: "D" }, world: .None, parent: 3 })
+    tab.forget_frame("ad")
+    assert tab.frames.len() == 3
+    assert tab.frames[2].frame_id == "card" && tab.frames[tab.frames[2].parent].frame_id == "pay"
+}
+
+test "a step in a frame waits for the frame's own site as long as for the page's" {
+    let tab = PageTab.new(1, "main", CdpSessionId { raw: "S" })
+    tab.url = "https://shop.example.com/"
+    tab.frames.push(PageFrame { frame_id: "pay", session: CdpSessionId { raw: "F" }, world: .None, parent: 0 })
+    tab.note_acted_frame(1)
+    tab.note_request_started(SentRequest { id: "1", kind: "Fetch", url: "https://api.pay.net/charge", asked_by: "https://pay.net/form", frame_id: "F1", is_prefetch: false }, 1000)
+    tab.note_request_started(SentRequest { id: "2", kind: "Fetch", url: "https://tracker.org/t", asked_by: "https://pay.net/form", frame_id: "F1", is_prefetch: false }, 1000)
+    assert tab.acted_frame() == 1 && tab.awaited_requests(1000, 1600, 9000, 500) == 1
+    tab.forget_frame("pay")
+    assert tab.acted_frame() == 0
+}

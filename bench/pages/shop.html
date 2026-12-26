@@ -1,0 +1,13 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Field Supply</title>
+<style>body{font:16px system-ui;margin:24px;max-width:900px}label{display:block;margin:8px 0}.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}.card{border:1px solid #ccc;padding:12px}.off{display:none}input,select,button{font:inherit;padding:6px}</style></head>
+<body><header><h1>Field Supply</h1><nav><a href="/shop.html">Shop</a> <a href="/article.html">Guide</a> <a href="/checkout.html">Checkout</a></nav><p id="cart">Cart has 0 items</p></header>
+<main><label>Search <input id="q" type="search" placeholder="Search products"></label><p id="status" role="status">24 products</p>
+<div class="grid" id="grid"></div></main>
+<script>
+const names=['Canvas tent','Wool blanket','Camp stove','Trail lantern','Steel mug','Rope coil','Folding saw','Map case','Water filter','Dry sack','Bow drill','Tin plate'];
+const items=Array.from({length:24},(_,i)=>({id:i+1,name:names[i%12]+(i>11?' XL':''),price:(12+i*7.5).toFixed(2)}));
+const grid=document.getElementById('grid'),status=document.getElementById('status');let cart=0,timer;
+const draw=l=>{grid.innerHTML=l.map(p=>`<article class="card"><h3>${p.name}</h3><p>$${p.price}</p><button data-id="${p.id}">Add ${p.name}</button></article>`).join('');status.textContent=l.length+' products'};draw(items);
+grid.addEventListener('click',async e=>{const b=e.target.closest('button');if(!b)return;b.disabled=true;const r=await fetch('/api/cart',{method:'POST',body:JSON.stringify({id:+b.dataset.id})});const j=await r.json();document.getElementById('cart').textContent='Cart has '+j.count+' items';b.disabled=false;b.textContent='Added'});
+document.getElementById('q').addEventListener('input',e=>{clearTimeout(timer);timer=setTimeout(async()=>{status.textContent='Searching';const r=await fetch('/api/search?q='+encodeURIComponent(e.target.value));draw(await r.json())},250)});
+</script></body></html>

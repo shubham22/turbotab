@@ -1,0 +1,705 @@
+/// One running browser: sends commands, follows Chrome's events, and runs TurboTab's code in pages.
+namespace turbotab
+
+/// Longest wait for Chrome to answer one command, in nanoseconds.
+const CDP_REPLY_TIMEOUT_NS: u64 = 15_000_000_000
+
+/// How long a server may take to answer with a page, in nanoseconds since the browser asked for it.
+const SLOW_SERVER_LIMIT_NS: u64 = 40_000_000_000
+
+/// How long Chrome itself gets to show it is alive after a page did not answer, in nanoseconds.
+const BROWSER_PROBE_TIMEOUT_NS: u64 = 2_000_000_000
+
+/// How long one request to the page's own site is awaited, in nanoseconds. Long polls never end.
+const SAME_SITE_WAIT_NS: u64 = 3_000_000_000
+
+/// How long requests to other sites, mostly trackers, are awaited, in nanoseconds.
+const OTHER_SITE_WAIT_NS: u64 = 500_000_000
+
+/// CSS animations and transitions run this many times faster, so a fading dialog is readable at once.
+const ANIMATION_SPEEDUP: u64 = 20
+
+/// How long Chrome may take to hand over its cookies when a saved login is written, in nanoseconds.
+const COOKIE_REPLY_TIMEOUT_NS: u64 = 2_000_000_000
+
+/// Most hosts that are named to the person who signs in.
+const MAX_HOSTS_OUT_OF_REACH: u64 = 200
+
+/// Most messages for the model kept between two answers.
+const MAX_BROWSER_NOTICES: u64 = 20
+
+/// A running Chrome, its tabs, and the rules it runs under. Must be closed.
+pub linear struct BrowserSession {
+    priv pipe: CdpPipe
+    /// The profile that is deleted at the end. Empty with a saved login.
+    priv temporary_dir: str
+    priv login: Option<SavedLogin>
+    /// The cookies as they were last written to the saved login. `.None` until Chrome has the login, and nothing
+    /// is written before that, because Chrome's own cookies may be incomplete.
+    priv saved_cookies: Option<str>
+    priv channel: str
+    pub reach: NetworkReachPolicy
+    pub vault: SecretVault
+    pub tabs: Vec<PageTab>
+    /// The number of the tab that steps act on.
+    pub active_tab: u64
+    priv last_tab_number: u64
+    pub last_control_number: u64
+    /// When the current action started. Only requests that started later are awaited.
+    pub action_started_at: u64
+    /// Whether the next confirm or prompt dialogs are answered with OK.
+    pub accept_dialogs: bool
+    /// Whether the page tried to download a file since the current steps began.
+    pub has_blocked_download: bool
+    /// Longest page text sent in one answer, in bytes.
+    pub max_answer_bytes: u64
+    /// What happened in the browser that the model should be told: dialogs, new tabs, blocked downloads.
+    pub notices: Vec<str>
+    /// Text a page wrote that belongs to a notice, such as what a dialog says. Shown as page text.
+    pub page_quotes: Vec<str>
+    /// Page text that explains why the current step failed, such as the options of a select.
+    pub step_page_words: str
+    /// Hosts outside the `--only` list that pages asked for, for the person who signs in.
+    pub hosts_out_of_reach: Vec<str>
+}
+
+/// Starts Chrome and prepares its first tab. Waits for Chrome only to put back the cookies of a saved login.
+pub fn BrowserSession.start(options: ChromeLaunchOptions, move vault: SecretVault) -> BrowserSession needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { BrowserError } {
+    let program = find_chrome_program(options)?
+    let channel = random_hex_word(12)?
+    if options.login_folder.is_empty() {
+        let profile_dir = create_private_profile_dir()?
+        let pipe = CdpPipe.launch(program, profile_dir, chrome_launch_args(options, options.reach, profile_dir), chrome_launch_env())?
+        return BrowserSession.prepare(move pipe, profile_dir, .None, channel, options.reach, move vault)?
+    }
+    let login = SavedLogin.open(options.login_folder, options.reach.only_hosts, options.is_sign_in)?
+    let reach = NetworkReachPolicy { only_hosts: login.hosts_of_this_run.clone(), private_hosts: [] }
+    let launched = try {
+        let profile_dir = login.chrome_profile_dir()?
+        CdpPipe.launch(program, "", chrome_launch_args(options, reach, profile_dir), chrome_launch_env())?
+    }
+    match move launched {
+        .Ok(pipe) => BrowserSession.prepare(move pipe, "", .Some(move login), channel, reach, move vault)?,
+        .Err(e) => {
+            login.close()
+            fail e
+        },
+    }
+}
+
+/// Sets the rules that hold for every page of a Chrome that was just started.
+priv fn BrowserSession.prepare(move pipe: CdpPipe, temporary_dir: str, move login: Option<SavedLogin>, channel: str, reach: NetworkReachPolicy, move vault: SecretVault) -> BrowserSession needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { BrowserError } {
+    let b = BrowserSession {
+        pipe: move pipe,
+        temporary_dir: temporary_dir.clone(),
+        login: move login,
+        saved_cookies: .None,
+        channel: "v$channel",
+        reach: NetworkReachPolicy { only_hosts: reach.only_hosts.clone(), private_hosts: reach.private_hosts.clone() },
+        vault: move vault,
+        tabs: [],
+        active_tab: 0,
+        last_tab_number: 0,
+        last_control_number: 0,
+        action_started_at: 0,
+        accept_dialogs: false,
+        has_blocked_download: false,
+        max_answer_bytes: MAX_ANSWER_BYTES,
+        notices: [],
+        page_quotes: [],
+        step_page_words: "",
+        hosts_out_of_reach: [],
+    }
+    let browser = CdpSessionId { raw: "" }
+    let _ = b.pipe.queue_command(browser, "Browser.setDownloadBehavior", r#"{"behavior":"deny","eventsEnabled":true}"#)
+    // Granting an empty list refuses every permission, such as camera, location and clipboard. It
+    // also spares Chrome on macOS a 28 ms look at the device permissions on every page open.
+    let _ = b.pipe.queue_command(browser, "Browser.grantPermissions", r#"{"permissions":[]}"#)
+    let _ = b.pipe.queue_command(browser, "Target.setAutoAttach", r#"{"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true,"filter":[{"type":"page"}]}"#)
+    try {
+        b.pipe.flush_commands()?
+        b.restore_lost_cookies()?
+    } catch {
+        e => {
+            b.close()
+            fail e
+        }
+    }
+    b
+}
+
+/// Puts back the cookies of a saved login that Chrome does not have any more, or only in an older form.
+priv fn BrowserSession.restore_lost_cookies(mut b: BrowserSession) needs { std.sys.Clock } fails { BrowserError } {
+    if b.login is .None {
+        return
+    }
+    let browser = CdpSessionId { raw: "" }
+    let call = b.pipe.queue_command(browser, "Storage.getCookies", "")
+    let present = cookies_of_reply(b.await_reply(call)?)?
+    let repair = if b.login is .Some(login) { login.cookie_repair(present)? } else { CookieRepair { clear_first: false, cookies_to_set: [] } }
+    if repair.clear_first {
+        let call = b.pipe.queue_command(browser, "Storage.clearCookies", "")
+        let _ = b.await_reply(call)?
+    }
+    // Chrome refuses a whole list for one cookie that it does not take, so each one is sent alone.
+    for cookie in repair.cookies_to_set {
+        let call = b.pipe.queue_command(browser, "Storage.setCookies", "{\"cookies\":[$cookie]}")
+        let _ = b.await_reply(call) catch {
+            BrowserError { kind: .Protocol, .. } => continue,
+            e => fail e,
+        }
+    }
+    b.saved_cookies = .Some("")
+}
+
+/// Writes the cookies to the saved login if they changed. Does nothing without one, or when no tab is
+/// open. On Linux, Chrome drops the session cookies with its last window and still answers for a moment.
+pub fn BrowserSession.save_login(mut b: BrowserSession) needs { std.sys.Fs, std.sys.Clock } fails { BrowserError } {
+    if b.saved_cookies is .None || b.tabs.is_empty() {
+        return
+    }
+    let call = b.pipe.queue_command(CdpSessionId { raw: "" }, "Storage.getCookies", "")
+    let .Some(body) = b.reply_within(call, COOKIE_REPLY_TIMEOUT_NS)? else { return }
+    let cookies = cookies_of_reply(body)?
+    if b.saved_cookies == .Some(cookies.clone()) || b.tabs.is_empty() {
+        return
+    }
+    if b.login is .Some(login) {
+        login.save_cookies(cookies)?
+    }
+    b.saved_cookies = .Some(cookies)
+}
+
+priv fn cookies_of_reply(body: str) -> str fails { BrowserError } {
+    try { std.bytes.to_str(std.json.Cursor.new(body).field("cookies")?.raw()?)? } catch { _ => fail unreadable_reply_error() }
+}
+
+/// Ends Chrome. Its profile is deleted with cookies and cache, or kept up to date if it is a saved login.
+pub fn BrowserSession.close(move b: BrowserSession) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    // Chrome may already be gone, and then the cookies of the last save stay.
+    let _ = (try b.save_login()).ok()
+    let BrowserSession { pipe, temporary_dir, login, .. } = move b
+    if move login is .Some(login) {
+        pipe.quit_and_close()
+        login.close()
+    } else {
+        pipe.close()
+        // The relay may have deleted the profile already, so a failure here means nothing is left to do.
+        let _ = (try std.sys.Fs.remove_tree(temporary_dir)).ok()
+    }
+}
+
+/// The position of the active tab in `tabs`. Waits for the first tab after a start.
+pub fn BrowserSession.active_tab_index(mut b: BrowserSession) -> u64 needs { std.sys.Clock } fails { BrowserError } {
+    let deadline = std.sys.Clock.now() + CDP_REPLY_TIMEOUT_NS
+    loop {
+        for i in 0..b.tabs.len() {
+            if b.tabs[i].number == b.active_tab {
+                return i
+            }
+        }
+        if !b.tabs.is_empty() {
+            b.active_tab = b.tabs[b.tabs.len() - 1].number
+            continue
+        }
+        if std.sys.Clock.now() > deadline {
+            fail BrowserError { kind: .TimedOut, message: "Chrome did not open a tab" }
+        }
+        let _ = b.handle_next_message(100_000_000)?
+    }
+}
+
+/// Handles everything Chrome already sent, without waiting.
+pub fn BrowserSession.drain_events(mut b: BrowserSession) needs { std.sys.Clock } fails { BrowserError } {
+    while b.handle_next_message(0)? {}
+}
+
+/// Waits up to `timeout_ns` for one message and handles it. False means none came.
+pub fn BrowserSession.handle_next_message(mut b: BrowserSession, timeout_ns: u64) -> bool needs { std.sys.Clock } fails { BrowserError } {
+    match b.pipe.next_message(timeout_ns)? {
+        .Some(.Event { name, session, body }) => {
+            b.handle_event(name, session, body)?
+            true
+        },
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// Queues a command for the page or frame behind `session`. Nothing is sent until a wait or a flush.
+pub fn BrowserSession.queue_page_command(mut b: BrowserSession, session: CdpSessionId, name: str, params: str) -> SentCdpCall {
+    b.pipe.queue_command(session, name, params)
+}
+
+/// Sends queued commands and waits for the reply to `call`, following events meanwhile. Fails with
+/// `.Protocol` when the tab or frame closes first.
+pub fn BrowserSession.await_reply(mut b: BrowserSession, call: SentCdpCall) -> str needs { std.sys.Clock } fails { BrowserError } {
+    if b.reply_within(call, CDP_REPLY_TIMEOUT_NS)? is .Some(body) {
+        return body.clone()
+    }
+    // Chrome holds its replies back until the server answers, and some searches take that long.
+    if b.awaited_page_asked_at() is .Some(asked_at) {
+        let now = std.sys.Clock.now()
+        let left = if now >= asked_at + SLOW_SERVER_LIMIT_NS { 0 } else { asked_at + SLOW_SERVER_LIMIT_NS - now }
+        if b.reply_within(call, left)? is .Some(body) {
+            return body.clone()
+        }
+    }
+    // One stuck page keeps the other tabs. A browser that answers nothing at all is replaced.
+    let probe = b.pipe.queue_command(CdpSessionId { raw: "" }, "Browser.getVersion", "")
+    if b.reply_within(probe, BROWSER_PROBE_TIMEOUT_NS)? is .Some(_) {
+        if b.awaited_page_asked_at() is .Some(_) {
+            let url_of_open_page = b.stop_loading_page()?
+            let left = if url_of_open_page == "about:blank" { "This tab is empty" } else { "The page before is still open" }
+            fail BrowserError { kind: .TimedOut, message: "The server has not answered within 40 seconds, so TurboTab stopped loading the page. $left" }
+        }
+        b.stop_page_scripts()?
+        fail BrowserError { kind: .TimedOut, message: "The page did not answer within 15 seconds, so TurboTab stopped its scripts. Look at the page or open another one" }
+    }
+    fail BrowserError { kind: .BrowserGone, message: "Chrome stopped answering" }
+}
+
+/// When the last action asked a server for a page that has not arrived in the active tab.
+priv fn BrowserSession.awaited_page_asked_at(b: BrowserSession) -> Option<u64> {
+    for t in b.tabs {
+        if t.number == b.active_tab {
+            return t.awaited_page_asked_at(b.action_started_at)
+        }
+    }
+    .None
+}
+
+/// Gives up on a page that has not arrived. The document before it stays in the active tab, and its address is returned.
+priv fn BrowserSession.stop_loading_page(mut b: BrowserSession) -> str needs { std.sys.Clock } fails { BrowserError } {
+    let tab = b.active_tab_index()?
+    let session = b.tabs[tab].frames[0].session.clone()
+    let call = b.queue_page_command(session, "Page.stopLoading", "")
+    let _ = b.reply_within(call, BROWSER_PROBE_TIMEOUT_NS)?
+    b.tabs[tab].phase = .Ready
+    b.tabs[tab].requests = []
+    b.tabs[tab].url.clone()
+}
+
+/// Interrupts whatever JavaScript runs in the active tab, such as an endless loop.
+priv fn BrowserSession.stop_page_scripts(mut b: BrowserSession) fails { BrowserError } {
+    for t in 0..b.tabs.len() {
+        if b.tabs[t].number != b.active_tab {
+            continue
+        }
+        for f in 0..b.tabs[t].frames.len() {
+            let session = b.tabs[t].frames[f].session.clone()
+            let _ = b.queue_page_command(session, "Runtime.terminateExecution", "")
+        }
+    }
+    b.pipe.flush_commands()?
+}
+
+priv fn BrowserSession.reply_within(mut b: BrowserSession, call: SentCdpCall, timeout_ns: u64) -> Option<str> needs { std.sys.Clock } fails { BrowserError } {
+    b.pipe.flush_commands()?
+    let deadline = std.sys.Clock.now() + timeout_ns
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            return .None
+        }
+        match b.pipe.next_message(deadline - now)? {
+            .Some(.Reply { call: got, body }) => if got == call.id { return .Some(body.clone()) },
+            .Some(.ReplyError { call: got, message }) => if got == call.id {
+                fail BrowserError { kind: .Protocol, message: message.clone() }
+            },
+            .Some(.Event { name, session, body }) => {
+                b.handle_event(name, session, body)?
+                if name == "Inspector.targetCrashed" && session == call.session {
+                    fail page_crashed_error()
+                }
+                if name == "Target.detachedFromTarget" && body.contains("\"${call.session.raw}\"") && !call.session.raw.is_empty() {
+                    fail BrowserError { kind: .Protocol, message: "The tab or frame closed" }
+                }
+            },
+            .None => (),
+        }
+    }
+}
+
+/// Runs a JavaScript expression in TurboTab's isolated world of one frame and returns its JSON value.
+/// `.None` means the document was replaced while the call ran, so the caller should start over.
+pub fn BrowserSession.call_page_agent(mut b: BrowserSession, tab: u64, frame: u64, expression: str) -> Option<str> needs { std.sys.Clock } fails { BrowserError } {
+    for _ in 0..3 {
+        let .Some(world) = b.isolated_world(tab, frame)? else { return .None }
+        let params = std.bytes.Bytes.with_capacity(expression.len() + 96)
+        params.push_str(r#"{"returnByValue":true,"awaitPromise":true,"contextId":"#)
+        params.push_u64(world)
+        params.push_str(r#","expression":"#)
+        std.json.push_str(mut params, expression)
+        params.push_byte('}')
+        let session = b.tabs[tab].frames[frame].session.clone()
+        let call = b.queue_page_command(session, "Runtime.evaluate", params.into_str_lossy())
+        let body = b.await_reply(call) catch {
+            BrowserError { kind: .Protocol, .. } => {
+                b.forget_world(tab, frame)
+                return .None
+            },
+            e => fail e,
+        }
+        let outcome = read_evaluation(body) catch {
+            _ => fail unreadable_reply_error()
+        }
+        match outcome {
+            .Value(json) => return .Some(json.clone()),
+            .Threw(message) => {
+                if !message.contains("turbotab is not defined") {
+                    fail BrowserError { kind: .Protocol, message: "TurboTab's page script failed: $message" }
+                }
+                b.inject_page_scripts(tab, frame, world)?
+            },
+        }
+    }
+    fail BrowserError { kind: .Protocol, message: "TurboTab could not run in this page" }
+}
+
+/// Takes the messages collected for the model since the last call.
+pub fn BrowserSession.take_notices(mut b: BrowserSession) -> Vec<str> {
+    std.mem.replace(mut b.notices, [])
+}
+
+/// Takes the page text that belongs to the collected messages.
+pub fn BrowserSession.take_page_quotes(mut b: BrowserSession) -> Vec<str> {
+    std.mem.replace(mut b.page_quotes, [])
+}
+
+priv fn page_crashed_error() -> BrowserError {
+    BrowserError { kind: .StepFailed, message: "The page crashed. Open it again" }
+}
+
+/// A JSON string literal for `text`.
+pub fn json_string_literal(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 2)
+    std.json.push_str(mut out, text)
+    out.into_str_lossy()
+}
+
+priv enum PageEvaluation {
+    Value(str)
+    Threw(str)
+}
+
+priv fn read_evaluation(body: str) -> PageEvaluation fails { std.json.Bad, std.Malformed } {
+    let root = std.json.Cursor.new(body)
+    if root.opt_field("exceptionDetails")? is .Some(thrown) {
+        let text = thrown.str_or("text", "")?
+        if thrown.opt_field("exception")? is .Some(e) {
+            text.push(" ")
+            text.push(e.str_or("description", "")?)
+        }
+        return .Threw(text)
+    }
+    match root.field("result")?.opt_field("value")? {
+        .Some(v) => .Value(std.bytes.to_str(v.raw()?)?),
+        .None => .Value("null"),
+    }
+}
+
+/// The JavaScript context TurboTab uses in one frame. The page's own scripts cannot see it.
+pub fn BrowserSession.isolated_world(mut b: BrowserSession, tab: u64, frame: u64) -> Option<u64> needs { std.sys.Clock } fails { BrowserError } {
+    if tab >= b.tabs.len() || frame >= b.tabs[tab].frames.len() {
+        return .None
+    }
+    if b.tabs[tab].crashed {
+        fail page_crashed_error()
+    }
+    if b.tabs[tab].reached_private_address {
+        fail BrowserError { kind: .Refused, message: "Blocked by TurboTab. The page reached a private address through a public name" }
+    }
+    if b.tabs[tab].frames[frame].world is .Some(w) {
+        return .Some(w)
+    }
+    let frame_id = b.tabs[tab].frames[frame].frame_id.clone()
+    let session = b.tabs[tab].frames[frame].session.clone()
+    let call = b.queue_page_command(session, "Page.createIsolatedWorld", "{\"frameId\":\"$frame_id\",\"worldName\":\"turbotab\"}")
+    let body = b.await_reply(call) catch {
+        BrowserError { kind: .Protocol, .. } => return .None,
+        e => fail e,
+    }
+    let world = std.json.Cursor.new(body).u64_or("executionContextId", 0) ?? 0
+    if world == 0 || tab >= b.tabs.len() || frame >= b.tabs[tab].frames.len() {
+        return .None
+    }
+    b.tabs[tab].frames[frame].world = .Some(world)
+    .Some(world)
+}
+
+priv fn BrowserSession.forget_world(mut b: BrowserSession, tab: u64, frame: u64) {
+    if tab < b.tabs.len() && frame < b.tabs[tab].frames.len() {
+        b.tabs[tab].frames[frame].world = .None
+    }
+}
+
+/// Covers documents that existed before the scripts were registered.
+priv fn BrowserSession.inject_page_scripts(mut b: BrowserSession, tab: u64, frame: u64, world: u64) needs { std.sys.Clock } fails { BrowserError } {
+    let session = b.tabs[tab].frames[frame].session.clone()
+    let source = json_string_literal(page_agent_source(b.channel))
+    let call = b.queue_page_command(session, "Runtime.evaluate", "{\"contextId\":$world,\"expression\":$source}")
+    let _ = b.await_reply(call) catch {
+        // The document was replaced meanwhile. The caller's next try sees the new one.
+        BrowserError { kind: .Protocol, .. } => return,
+        e => fail e,
+    }
+}
+
+/// Sets up a page or a cross-origin frame before any of its own scripts run.
+priv fn BrowserSession.prepare_target(mut b: BrowserSession, session: CdpSessionId) {
+    let prelude = json_string_literal(PAGE_PRELUDE_SCRIPT.replace("__TURBOTAB_CHANNEL__", b.channel))
+    let agent = json_string_literal(page_agent_source(b.channel))
+    let _ = b.pipe.queue_command(session, "Page.enable", "")
+    let _ = b.pipe.queue_command(session, "Network.enable", r#"{"maxTotalBufferSize":0,"maxResourceBufferSize":0,"maxPostDataSize":0}"#)
+    let _ = b.pipe.queue_command(session, "DOM.enable", "")
+    let _ = b.pipe.queue_command(session, "Page.addScriptToEvaluateOnNewDocument", "{\"source\":$prelude,\"runImmediately\":true}")
+    let _ = b.pipe.queue_command(session, "Page.addScriptToEvaluateOnNewDocument", "{\"source\":$agent,\"worldName\":\"turbotab\",\"runImmediately\":true}")
+    let _ = b.pipe.queue_command(session, "Animation.enable", "")
+    let _ = b.pipe.queue_command(session, "Animation.setPlaybackRate", "{\"playbackRate\":$ANIMATION_SPEEDUP}")
+    let _ = b.pipe.queue_command(session, "Target.setAutoAttach", r#"{"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true,"filter":[{"type":"iframe"},{"type":"worker"}]}"#)
+    let _ = b.pipe.queue_command(session, "Runtime.runIfWaitingForDebugger", "")
+}
+
+/// Adds a message for the model in TurboTab's own words. Page text goes to `add_page_quote`.
+pub fn BrowserSession.add_notice(mut b: BrowserSession, text: str) {
+    if b.notices.len() < MAX_BROWSER_NOTICES {
+        b.notices.push(text.clone())
+    }
+}
+
+/// Adds a line of page text that explains a notice. Secrets are removed before the text is cut.
+pub fn BrowserSession.add_page_quote(mut b: BrowserSession, what: str, text: str) {
+    if b.page_quotes.len() < MAX_BROWSER_NOTICES {
+        b.page_quotes.push("$what ${b.quote_page_text(text)}")
+    }
+}
+
+/// Page text in quotes, on one line and without secrets. Brackets become round, so that it cannot
+/// pass for one of TurboTab's controls.
+pub fn BrowserSession.quote_page_text(b: BrowserSession, text: str) -> str {
+    short_quote(b.model_safe_text(text).replace("[", "(").replace("［", "("))
+}
+
+priv fn BrowserSession.tab_of_session(b: BrowserSession, session: CdpSessionId) -> Option<u64> {
+    for i in 0..b.tabs.len() {
+        if b.tabs[i].owns_session(session) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn BrowserSession.handle_event(mut b: BrowserSession, name: str, session: CdpSessionId, body: str) needs { std.sys.Clock } fails { BrowserError } {
+    b.apply_event(name, session, body) catch {
+        std.json.Bad { .. } => fail unreadable_reply_error(),
+    }
+    b.pipe.flush_commands()?
+}
+
+priv fn BrowserSession.apply_event(mut b: BrowserSession, name: str, session: CdpSessionId, body: str) needs { std.sys.Clock } fails { std.json.Bad } {
+    let e = std.json.Cursor.new(body)
+    if name == "Target.attachedToTarget" {
+        return b.attach_target(session, e)?
+    }
+    if name == "Target.detachedFromTarget" {
+        return b.detach_target(CdpSessionId { raw: e.str_or("sessionId", "")? })
+    }
+    if name == "Browser.downloadWillBegin" {
+        b.has_blocked_download = true
+        let frame_id = e.str_or("frameId", "")?
+        for t in mut b.tabs {
+            if t.frames[0].frame_id == frame_id {
+                t.forget_answer_of_file()
+            }
+        }
+        // Chrome rewrites punctuation in file names, which would hide a secret from redaction.
+        if b.vault.is_empty() {
+            b.add_page_quote("blocked download", e.str_or("suggestedFilename", "")?)
+        }
+        return b.add_notice("The page tried to download a file. TurboTab blocks downloads.")
+    }
+    let .Some(tab) = b.tab_of_session(session) else { return }
+    match name {
+        "Network.webSocketCreated" => b.note_host_out_of_reach(e.str_or("url", "")?),
+        "Network.requestWillBeSent" => {
+            let request = e.field("request")?
+            b.note_host_out_of_reach(request.str_or("url", "")?)
+            // A worker's own script belongs to no document, and Chrome never says that it finished.
+            if e.str_or("loaderId", "")?.is_empty() {
+                return
+            }
+            let sent = SentRequest { id: e.str_or("requestId", "")?, kind: e.str_or("type", "")?, url: request.str_or("url", "")?, asked_by: e.str_or("documentURL", "")?, frame_id: e.str_or("frameId", "")?, is_prefetch: has_prefetch_header(request.field("headers")?)? }
+            b.tabs[tab].note_request_started(sent, std.sys.Clock.now())
+        },
+        "Network.loadingFinished" => b.tabs[tab].note_request_ended(e.str_or("requestId", "")?),
+        "Network.loadingFailed" => b.tabs[tab].note_request_ended(e.str_or("requestId", "")?),
+        "Network.responseReceived" => {
+            if e.str_or("type", "")? == "Document" && e.str_or("frameId", "")? == b.tabs[tab].frames[0].frame_id {
+                let response = e.field("response")?
+                b.tabs[tab].http_status = response.field("status")?.as_u64()?
+                b.tabs[tab].media_type = response.str_or("mimeType", "")?
+            }
+            b.check_response_address(tab, e)?
+        },
+        "Page.frameStartedNavigating" => {
+            let kind = e.str_or("navigationType", "")?
+            if e.str_or("frameId", "")? == b.tabs[tab].frames[0].frame_id && kind != "sameDocument" && kind != "historySameDocument" {
+                b.tabs[tab].phase = .Loading
+                b.tabs[tab].http_status = 0
+                b.tabs[tab].media_type = ""
+            }
+        },
+        "Page.frameNavigated" => {
+            let frame = e.field("frame")?
+            let id = frame.str_or("id", "")?
+            if id == b.tabs[tab].frames[0].frame_id {
+                b.tabs[tab].reset_for_new_document(frame.str_or("url", "")?, std.sys.Clock.now())
+                if e.str_or("type", "")? == "BackForwardCacheRestore" {
+                    b.tabs[tab].phase = .Ready
+                }
+            } else {
+                for f in mut b.tabs[tab].frames {
+                    if f.frame_id == id {
+                        f.world = .None
+                    }
+                }
+            }
+        },
+        "Page.domContentEventFired" => if session.raw == b.tabs[tab].frames[0].session.raw {
+            b.tabs[tab].phase = .Ready
+        },
+        "Page.frameStoppedLoading" => if e.str_or("frameId", "")? == b.tabs[tab].frames[0].frame_id {
+            b.tabs[tab].phase = .Ready
+        },
+        "Page.frameDetached" => {
+            let id = e.str_or("frameId", "")?
+            if e.str_or("reason", "")? != "swap" && id != b.tabs[tab].frames[0].frame_id {
+                b.tabs[tab].forget_frame(id)
+            }
+        },
+        "Page.javascriptDialogOpening" => b.answer_dialog(session, e.str_or("type", "")?, e.str_or("message", "")?),
+        "Inspector.targetCrashed" => if session.raw == b.tabs[tab].frames[0].session.raw {
+            b.tabs[tab].phase = .Ready
+            b.tabs[tab].crashed = true
+        } else {
+            b.forget_frames_of_session(tab, session)
+        },
+        _ => (),
+    }
+}
+
+/// Whether a page marks its own request as loading another page ahead. Next.js does this with one of two headers.
+/// Chrome's own ways to load ahead have a resource type that TurboTab never waits for.
+priv fn has_prefetch_header(headers: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let rest = headers
+    while rest.next_field()? is .Some(header) {
+        let name = std.bytes.to_str(header.key_raw) ?? ""
+        if std.text.eq_ignore_ascii_case(name, "next-router-prefetch") || std.text.eq_ignore_ascii_case(name, "purpose") && header.value.as_str()? == "prefetch" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn BrowserSession.attach_target(mut b: BrowserSession, parent: CdpSessionId, e: std.json.Cursor) fails { std.json.Bad } {
+    let session = CdpSessionId { raw: e.str_or("sessionId", "")? }
+    let info = e.field("targetInfo")?
+    let id = info.str_or("targetId", "")?
+    let kind = info.str_or("type", "")?
+    if kind == "page" {
+        b.last_tab_number += 1
+        let opened_by_page = info.opt_str("openerId")? is .Some(_)
+        b.tabs.push(PageTab.new(b.last_tab_number, id, session))
+        b.active_tab = b.last_tab_number
+        if opened_by_page {
+            b.add_notice("The page opened tab ${b.last_tab_number}, which is now active.")
+        }
+    } else if kind == "iframe" {
+        if b.tab_of_session(parent) is .Some(tab) {
+            b.tabs[tab].forget_frame(id)
+            let owner: u64 = 0
+            for i in 0..b.tabs[tab].frames.len() {
+                if b.tabs[tab].frames[i].session.raw == parent.raw {
+                    owner = i
+                }
+            }
+            b.tabs[tab].frames.push(PageFrame { frame_id: id, session: session.clone(), world: .None, parent: owner })
+        }
+    }
+    if kind == "page" || kind == "iframe" {
+        b.prepare_target(session)
+    } else {
+        // Chrome pauses new workers until they are released, even when nobody debugs them.
+        let _ = b.pipe.queue_command(session, "Runtime.runIfWaitingForDebugger", "")
+    }
+}
+
+priv fn BrowserSession.detach_target(mut b: BrowserSession, session: CdpSessionId) {
+    let .Some(tab) = b.tab_of_session(session) else { return }
+    if b.tabs[tab].frames[0].session.raw == session.raw {
+        let number = b.tabs[tab].number
+        b.tabs.retain { t => t.number != number }
+        b.add_notice("Tab $number closed.")
+    } else {
+        b.forget_frames_of_session(tab, session)
+    }
+}
+
+priv fn BrowserSession.forget_frames_of_session(mut b: BrowserSession, tab: u64, session: CdpSessionId) {
+    let gone: Vec<str> = []
+    for f in b.tabs[tab].frames {
+        if f.session.raw == session.raw {
+            gone.push(f.frame_id.clone())
+        }
+    }
+    for id in gone {
+        b.tabs[tab].forget_frame(id)
+    }
+}
+
+/// A public name can resolve to a private address, which the resolver rules cannot see. The
+/// address of every response is checked, and the page is replaced before the model can read it.
+/// The request itself has already been sent by then.
+priv fn BrowserSession.check_response_address(mut b: BrowserSession, tab: u64, e: std.json.Cursor) fails { std.json.Bad } {
+    let response = e.field("response")?
+    let address = response.str_or("remoteIPAddress", "")?
+    if address.is_empty() || !is_private_host(address) || b.tabs[tab].reached_private_address {
+        return
+    }
+    let url = response.str_or("url", "")?
+    let host = url_host(url)
+    // Chrome's own PDF viewer answers for a PDF file. The file itself is checked under its own address.
+    if b.reach.names_host(host) || url.starts_with("chrome-extension://") {
+        return
+    }
+    b.tabs[tab].reached_private_address = true
+    let _ = b.pipe.queue_command(b.tabs[tab].frames[0].session.clone(), "Page.navigate", r#"{"url":"about:blank"}"#)
+    b.add_page_quote("blocked host", host)
+    b.add_notice("Blocked by TurboTab. The host resolves to the private address $address.")
+}
+
+priv fn BrowserSession.note_host_out_of_reach(mut b: BrowserSession, url: str) {
+    let host = url_host(url)
+    if (url.starts_with("http") || url.starts_with("ws")) && !b.reach.allows_host(host) && !b.hosts_out_of_reach.contains(host) && b.hosts_out_of_reach.len() < MAX_HOSTS_OUT_OF_REACH {
+        b.hosts_out_of_reach.push(host)
+    }
+}
+
+/// Alerts are acknowledged. Questions are answered with Cancel unless the model chose otherwise.
+priv fn BrowserSession.answer_dialog(mut b: BrowserSession, session: CdpSessionId, kind: str, message: str) {
+    let accept = kind == "alert" || kind == "beforeunload" || b.accept_dialogs
+    let _ = b.pipe.queue_command(session, "Page.handleJavaScriptDialog", "{\"accept\":$accept}")
+    let answer = if accept { "OK" } else { "Cancel" }
+    b.add_notice("The page showed a dialog of type $kind. TurboTab answered $answer.")
+    if !message.is_empty() {
+        b.add_page_quote("dialog says", message)
+    }
+}
+
+/// Page text quoted inside one of TurboTab's own sentences, cut to 200 bytes and kept on one line.
+pub fn short_quote(text: str) -> str {
+    let end = std.bytes.utf8_safe_prefix_len(text, if text.len() > 200 { 200 } else { text.len() })
+    let cut: str = text[0..end].clone()
+    json_string_literal(cut)
+}

@@ -1,0 +1,229 @@
+/// The Chrome DevTools Protocol over an inherited pipe: NUL-terminated JSON both ways.
+/// Chrome opens no TCP debugging port, so no other local program can drive the browser.
+namespace turbotab
+
+/// Largest single message accepted from Chrome, in bytes. A full-page screenshot fits.
+const MAX_CDP_MESSAGE_BYTES: u64 = 67_108_864
+
+/// Maps Chrome's pipe descriptors 3 and 4 onto the child's stdin and stdout and runs Chrome.
+/// Chrome exits when the pipe closes, even if TurboTab was killed, and then the profile of a single run is deleted.
+const CHROME_PIPE_RELAY: str = r#"p=$1; shift; "$0" "$@" 3<&0 4>&1 0</dev/null 1>/dev/null 2>/dev/null; [ -z "$p" ] || rm -rf -- "$p""#
+
+/// How long Chrome gets to write a saved login to its files and end, in nanoseconds.
+const CHROME_QUIT_TIMEOUT_NS: u64 = 5_000_000_000
+
+/// Identifies one command sent to Chrome so its reply can be matched.
+@derive(Copy, Eq, Show)
+pub struct CdpCallId {
+    pub raw: u64
+}
+
+/// A command whose reply is still to come, and the page or frame that has to give it.
+pub struct SentCdpCall {
+    pub id: CdpCallId
+    pub session: CdpSessionId
+}
+
+/// Identifies one attached page or frame. Empty means the browser itself.
+@derive(Eq, Show)
+pub struct CdpSessionId {
+    pub raw: str
+}
+
+/// One message from Chrome. `body` is the raw JSON of the result or of the event parameters.
+pub enum CdpMessage {
+    Reply { call: CdpCallId, body: str }
+    ReplyError { call: CdpCallId, message: str }
+    Event { name: str, session: CdpSessionId, body: str }
+}
+
+/// A running Chrome and the private pipe to it. Must be closed, which also ends Chrome.
+pub linear struct CdpPipe {
+    priv child: std.sys.IoChild
+    priv incoming: std.bytes.Bytes
+    priv read_at: u64
+    priv searched_to: u64
+    priv outgoing: std.bytes.Bytes
+    priv last_call: u64
+    /// Whether the program has sent anything. One that never did is probably not Chrome.
+    priv has_answered: bool
+}
+
+/// Starts Chrome with its debugging pipe attached to this process. `temporary_dir` is deleted
+/// once Chrome has exited. Empty means that nothing is.
+pub fn CdpPipe.launch(program: str, temporary_dir: str, args: Vec<str>, env: Vec<str>) -> CdpPipe needs { std.sys.Process } fails { BrowserError } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", CHROME_PIPE_RELAY, program.clone(), temporary_dir.clone()]
+    for a in args {
+        cmd.args.push(a.clone())
+    }
+    cmd.env = .Some(env.clone())
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    let child = std.sys.spawn_io(cmd, options) catch {
+        e => fail browser_gone_error(e)
+    }
+    CdpPipe {
+        child,
+        incoming: std.bytes.Bytes.with_capacity(262_144),
+        read_at: 0,
+        searched_to: 0,
+        outgoing: std.bytes.Bytes.with_capacity(8192),
+        last_call: 0,
+        has_answered: false,
+    }
+}
+
+/// Queues one command without sending it, so several commands leave in a single write.
+/// `params` is the raw JSON object of parameters, or empty for none.
+pub fn CdpPipe.queue_command(mut p: CdpPipe, session: CdpSessionId, name: str, params: str) -> SentCdpCall {
+    p.last_call += 1
+    p.outgoing.push_str(r#"{"id":"#)
+    p.outgoing.push_u64(p.last_call)
+    if !session.raw.is_empty() {
+        p.outgoing.push_str(r#","sessionId":""#)
+        p.outgoing.push_str(session.raw)
+        p.outgoing.push_byte('"')
+    }
+    p.outgoing.push_str(r#","method":""#)
+    p.outgoing.push_str(name)
+    p.outgoing.push_byte('"')
+    if !params.is_empty() {
+        p.outgoing.push_str(r#","params":"#)
+        p.outgoing.push_str(params)
+    }
+    p.outgoing.push_byte('}')
+    p.outgoing.push_byte(0)
+    SentCdpCall { id: CdpCallId { raw: p.last_call }, session: session.clone() }
+}
+
+/// Sends every queued command.
+pub fn CdpPipe.flush_commands(mut p: CdpPipe) fails { BrowserError } {
+    if p.outgoing.is_empty() {
+        return
+    }
+    p.child.write_all(p.outgoing.view_of()) catch {
+        e => fail browser_gone_error(e)
+    }
+    p.outgoing.clear()
+}
+
+/// Waits up to `timeout_ns` for the next message TurboTab cares about. `.None` means none arrived.
+pub fn CdpPipe.next_message(mut p: CdpPipe, timeout_ns: u64) -> Option<CdpMessage> needs { std.sys.Clock } fails { BrowserError } {
+    let deadline = std.sys.Clock.now() + timeout_ns
+    loop {
+        while p.next_frame_end() is .Some(end) {
+            let start = p.read_at
+            p.read_at = end + 1
+            p.searched_to = end + 1
+            let parsed = parse_cdp_message(p.incoming.view_range(start, end)) catch {
+                _ => fail unreadable_reply_error()
+            }
+            if move parsed is .Some(m) {
+                return .Some(move m)
+            }
+        }
+        if p.read_at == p.incoming.len() {
+            p.incoming.clear()
+            p.read_at = 0
+            p.searched_to = 0
+        } else if p.read_at > 1_048_576 {
+            p.incoming.consume(p.read_at)
+            p.searched_to -= p.read_at
+            p.read_at = 0
+        }
+        if p.incoming.len() - p.read_at > MAX_CDP_MESSAGE_BYTES {
+            fail BrowserError { kind: .Protocol, message: "Chrome sent a message larger than 64 MB" }
+        }
+        let now = std.sys.Clock.now()
+        let left: u64 = if now >= deadline { 0 } else { deadline - now }
+        let got = p.child.read_stdout_within(mut p.incoming, left) catch {
+            std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. } => return .None,
+            e => fail browser_gone_error(e),
+        }
+        if got == 0 && !p.has_answered {
+            // Chrome's sandbox needs user namespaces, which root does not get and Docker blocks by default.
+            let on_linux = if std.os.linux() { ". Chrome also ends when it runs as root, or when a container or the system does not let it build its sandbox. The README of TurboTab says how to allow it" } else { "" }
+            fail BrowserError { kind: .BrowserGone, message: "The browser ended without answering. Check that its path leads to Chrome or Chromium$on_linux" }
+        }
+        if got == 0 {
+            fail BrowserError { kind: .BrowserGone, message: "Chrome closed the debugging pipe" }
+        }
+        p.has_answered = true
+    }
+}
+
+/// Ends Chrome and everything it started.
+pub fn CdpPipe.close(move p: CdpPipe) needs { std.sys.Process } {
+    let CdpPipe { child, .. } = move p
+    child.abort()
+}
+
+/// Lets Chrome write its files and end by itself, then ends whatever is left.
+pub fn CdpPipe.quit_and_close(move p: CdpPipe) needs { std.sys.Process } {
+    p.child.close_stdin()
+    let _ = (try p.child.wait_within(CHROME_QUIT_TIMEOUT_NS)).ok()
+    p.close()
+}
+
+priv fn CdpPipe.next_frame_end(mut p: CdpPipe) -> Option<u64> {
+    let len = p.incoming.len()
+    if p.searched_to >= len {
+        return .None
+    }
+    let at = std.bytes.find_byte(p.incoming.view_of(), p.searched_to, len, 0)
+    p.searched_to = at
+    if at < len { .Some(at) } else { .None }
+}
+
+/// Reads one frame. Events TurboTab never uses are dropped before their bodies are copied.
+priv fn parse_cdp_message(frame: [u8]) -> Option<CdpMessage> fails { std.json.Bad, std.Malformed } {
+    let root = std.json.Cursor.new(frame)
+    if root.opt_u64("id")? is .Some(id) {
+        let call = CdpCallId { raw: id }
+        if root.opt_field("error")? is .Some(e) {
+            return .Some(.ReplyError { call, message: e.str_or("message", "unknown error")? })
+        }
+        return .Some(.Reply { call, body: std.bytes.to_str(root.field("result")?.raw()?)? })
+    }
+    let name = root.str_or("method", "")?
+    if !is_used_cdp_event(name) {
+        return .None
+    }
+    let session = CdpSessionId { raw: root.str_or("sessionId", "")? }
+    .Some(.Event { name, session, body: std.bytes.to_str(root.field("params")?.raw()?)? })
+}
+
+priv fn is_used_cdp_event(name: str) -> bool {
+    match name {
+        "Network.webSocketCreated" | "Network.requestWillBeSent" | "Network.loadingFinished" | "Network.loadingFailed" | "Network.responseReceived" => true,
+        "Page.frameNavigated" | "Page.domContentEventFired" | "Page.frameStartedNavigating" | "Page.frameStoppedLoading" | "Page.frameDetached" => true,
+        "Page.javascriptDialogOpening" | "Browser.downloadWillBegin" | "Inspector.targetCrashed" => true,
+        "Target.attachedToTarget" | "Target.detachedFromTarget" => true,
+        _ => false,
+    }
+}
+
+/// One line per message, so tests can compare whole messages.
+priv fn describe_cdp_message(m: Option<CdpMessage>) -> str {
+    match m {
+        .Some(.Reply { call, body }) => "reply ${call.raw} $body",
+        .Some(.ReplyError { call, message }) => "error ${call.raw} $message",
+        .Some(.Event { name, session, body }) => "event $name ${session.raw} $body",
+        .None => "dropped",
+    }
+}
+
+test "replies, errors and events are told apart" {
+    let reply = parse_cdp_message(r#"{"id":7,"result":{"a":[1,2]},"sessionId":"S"}"#)?
+    assert describe_cdp_message(reply) == r#"reply 7 {"a":[1,2]}"#
+    let failed = parse_cdp_message(r#"{"id":8,"error":{"code":-32000,"message":"no node"}}"#)?
+    assert describe_cdp_message(failed) == "error 8 no node"
+    let event = parse_cdp_message(r#"{"method":"Page.frameNavigated","params":{"x":1},"sessionId":"S"}"#)?
+    assert describe_cdp_message(event) == r#"event Page.frameNavigated S {"x":1}"#
+}
+
+test "events TurboTab does not use are dropped" {
+    let quiet = parse_cdp_message(r#"{"method":"Network.dataReceived","params":{}}"#)?
+    assert describe_cdp_message(quiet) == "dropped"
+}

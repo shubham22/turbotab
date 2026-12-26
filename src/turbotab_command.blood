@@ -1,0 +1,189 @@
+/// The command line: which operation to run and what the browser may reach.
+namespace turbotab
+
+/// Released version, also reported to MCP clients.
+pub const TURBOTAB_VERSION: str = "0.4.0"
+
+/// Help text for the command line.
+pub const TURBOTAB_USAGE: str = r#"TurboTab is a browser for AI agents.
+
+  turbotab mcp           serve the browser to an agent over MCP
+  turbotab look URL      print a page the way an agent sees it
+  turbotab read URL      print the main text of a page
+  turbotab run URL       open a page, run the steps on standard input, print the result
+  turbotab login URL     sign in by hand in a window and keep the login, needs --profile
+  turbotab doctor        check that Chrome starts and report how long it takes
+  turbotab version
+  turbotab help
+
+  --only HOST            reach only this host, repeatable, *.example.com covers subdomains
+  --allow-private HOST   reach this private address, such as localhost, repeatable
+  --profile DIR          use the login that turbotab login saved in the folder DIR
+  --secret NAME@HOST     let the agent type $NAME into pages on HOST without seeing it
+  --no-answer-limit      send long pages whole instead of 14 KB per answer
+  --browser PATH         Chrome or Chromium to run, also TURBOTAB_BROWSER
+  --show                 show the browser window
+"#
+
+/// A parsed command line.
+pub struct TurboTabCommand {
+    pub action: str
+    /// The page to open, for commands that take one.
+    pub url: str
+    priv only_hosts: Vec<str>
+    priv private_hosts: Vec<str>
+    /// Names of environment variables with their hosts, as `NAME@host`.
+    priv secrets: Vec<str>
+    priv browser_path: str
+    priv show_window: bool
+    priv login_folder: str
+    priv no_answer_limit: bool
+}
+
+/// Reads the command line. The error is a sentence for the person who typed it.
+pub fn parse_turbotab_command(args: Vec<str>) -> TurboTabCommand fails { BrowserError } {
+    let c = TurboTabCommand { action: "", url: "", only_hosts: [], private_hosts: [], secrets: [], browser_path: "", show_window: false, login_folder: "", no_answer_limit: false }
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if arg == "--help" || arg == "-h" {
+            c.action = "help"
+            return c
+        }
+        if arg == "--version" || arg == "-v" {
+            c.action = "version"
+            return c
+        }
+        if arg == "--show" {
+            c.show_window = true
+            continue
+        }
+        if arg == "--no-answer-limit" {
+            c.no_answer_limit = true
+            continue
+        }
+        if !arg.starts_with("-") {
+            if c.action.is_empty() {
+                c.action = arg
+            } else if c.url.is_empty() {
+                c.url = arg
+            } else {
+                fail unreadable_command("Unexpected argument $arg")
+            }
+            continue
+        }
+        // `--only=HOST` means the same as `--only HOST`.
+        let equals = arg.find("=") ?? arg.len()
+        let option: str = arg[0..equals].clone()
+        if option != "--only" && option != "--allow-private" && option != "--browser" && option != "--secret" && option != "--profile" {
+            fail unreadable_command("Unknown option $arg")
+        }
+        let value = ""
+        if equals < arg.len() {
+            value = arg[equals + 1..].clone()
+        } else if i < args.len() && !args[i].starts_with("-") {
+            value = args[i].clone()
+            i += 1
+        }
+        if value.is_empty() {
+            fail unreadable_command("$option needs a value")
+        }
+        match option {
+            "--only" => c.only_hosts.push(checked_host(value)?),
+            "--allow-private" => c.private_hosts.push(checked_host(value)?),
+            "--browser" => c.browser_path = value,
+            "--profile" => c.login_folder = value,
+            _ => {
+                let at = value.find("@") ?? 0
+                if at == 0 {
+                    fail unreadable_command("Write a secret as NAME@HOST")
+                }
+                let _ = checked_host(value[at + 1..].clone())?
+                c.secrets.push(value)
+            },
+        }
+    }
+    let needs_url = c.action == "look" || c.action == "read" || c.action == "run" || c.action == "login"
+    if needs_url && c.url.is_empty() {
+        fail unreadable_command("${c.action} needs a URL")
+    }
+    if c.action == "login" && c.login_folder.is_empty() {
+        fail unreadable_command("login needs --profile DIR, the folder to keep the login in")
+    }
+    let takes_no_url = c.action == "mcp" || c.action == "doctor" || c.action == "version"
+    if takes_no_url && !c.url.is_empty() {
+        fail unreadable_command("${c.action} takes no argument, but got ${c.url}")
+    }
+    c
+}
+
+/// Starts the browser that this command asks for.
+pub fn TurboTabCommand.start_browser(c: TurboTabCommand) -> BrowserSession needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { BrowserError } {
+    let b = BrowserSession.start(c.launch_options(), c.secret_vault()?)?
+    if c.no_answer_limit { b.max_answer_bytes = NO_ANSWER_LIMIT_BYTES }
+    b
+}
+
+/// How to start Chrome for this command.
+pub fn TurboTabCommand.launch_options(c: TurboTabCommand) -> ChromeLaunchOptions {
+    ChromeLaunchOptions {
+        browser_path: c.browser_path.clone(),
+        show_window: c.show_window || c.action == "login",
+        login_folder: c.login_folder.clone(),
+        is_sign_in: c.action == "login",
+        reach: NetworkReachPolicy { only_hosts: c.only_hosts.clone(), private_hosts: c.private_hosts.clone() },
+    }
+}
+
+/// Loads the values of the named secrets from the environment.
+pub fn TurboTabCommand.secret_vault(c: TurboTabCommand) -> SecretVault needs { std.sys.Env } fails { BrowserError } {
+    let vault = SecretVault.new()
+    for entry in c.secrets {
+        let at = entry.find("@") ?? 0
+        let name: str = entry[0..at].clone()
+        let host: str = entry[at + 1..].clone()
+        let value = std.sys.Env.var(name) ?? ""
+        if value.is_empty() {
+            fail unreadable_command("The environment has no value for secret $name")
+        }
+        if secret_value_weakness(value) is .Some(weakness) {
+            fail unreadable_command("Secret $name $weakness. TurboTab could not reliably hide it")
+        }
+        vault.add_secret(name, value, [host])
+    }
+    vault
+}
+
+priv fn unreadable_command(message: str) -> BrowserError {
+    BrowserError { kind: .Refused, message: message.clone() }
+}
+
+priv fn checked_host(host: str) -> str fails { BrowserError } {
+    if !is_valid_host_pattern(host) {
+        fail unreadable_command("${short_quote(host)} is not a host name. Leave out https:// and paths")
+    }
+    host.ascii_lower_str()
+}
+
+test "options and arguments are read in any order" {
+    let c = parse_turbotab_command(["--only", "Shop.example", "look", "https://shop.example", "--show"])?
+    assert c.action == "look" && c.url == "https://shop.example" && c.show_window && c.only_hosts == ["shop.example"]
+    for bad in ["look", "mcp --only", "mcp --only=", "mcp --only --show", "mcp --only https://a.com", "mcp --nope", "mcp --no-answer-limit=1", "look -x", "mcp --show=1", "mcp --secret NAME", "mcp --secret @a.com", "mcp extra", "doctor extra", "login https://a.com", "login --profile /p"] {
+        assert (try parse_turbotab_command(bad.split(" "))) is .Err(_)
+    }
+}
+
+test "an option takes its value after a space or an equals sign" {
+    let c = parse_turbotab_command(["mcp", "--only=Shop.example", "--browser=/a=b", "--secret=KEY@shop.example"])?
+    assert c.only_hosts == ["shop.example"] && c.browser_path == "/a=b" && c.secrets == ["KEY@shop.example"]
+}
+
+test "help and version work after any command" {
+    for line in ["-h", "--help", "mcp --help", "look -h", "help"] {
+        assert parse_turbotab_command(line.split(" "))?.action == "help"
+    }
+    for line in ["-v", "--version", "version"] {
+        assert parse_turbotab_command(line.split(" "))?.action == "version"
+    }
+}

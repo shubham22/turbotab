@@ -1,0 +1,1595 @@
+{
+ "mode": "table",
+ "began": "2026-12-25T22:42:15.819Z",
+ "finished": "2026-12-25T22:51:01.121Z",
+ "browser": "Google Chrome for Testing 149.0.7827.55",
+ "node": "v24.19.0",
+ "rounds": 5,
+ "repeat": 1,
+ "framesBefore": 61,
+ "framesAfter": 61,
+ "loadBefore": 11.9228515625,
+ "loadAfter": 2.3359375,
+ "samples": [
+  {
+   "tool": "agent-browser",
+   "task": "cold",
+   "correctMs": 980.438458,
+   "answerBytes": 4127
+  },
+  {
+   "tool": "agent-browser",
+   "task": "table",
+   "openMs": 3110.9533749999996,
+   "lookMs": 2881.8928750000005,
+   "lookBytes": 1279993,
+   "actMs": 2847.336124999999,
+   "calls": 1,
+   "answerBytes": 1280000,
+   "rightFirstTime": true,
+   "extraLooks": 0,
+   "right": true,
+   "correctMs": 2847.336124999999
+  },
+  {
+   "tool": "agent-browser",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "agent-browser",
+     "mb": 385.90625
+    }
+   ]
+  },
+  {
+   "tool": "browser-use",
+   "task": "cold",
+   "correctMs": 1033.1308330059983,
+   "answerBytes": 1482,
+   "error": null
+  },
+  {
+   "tool": "browser-use",
+   "task": "table",
+   "openMs": 13879.470957966987,
+   "lookMs": 10444.694166944828,
+   "lookBytes": 3093,
+   "actMs": 14116.431541973725,
+   "calls": 1,
+   "answerBytes": 3098,
+   "rightFirstTime": true,
+   "error": null,
+   "extraLooks": 0,
+   "right": true,
+   "correctMs": 14116.431541973725
+  },
+  {
+   "tool": "browser-use",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "python",
+     "mb": 2472.84375
+    },
+    {
+     "program": "python",
+     "mb": 209.46875
+    },
+    {
+     "program": "python",
+     "mb": 9.515625
+    }
+   ]
+  },
+  {
+   "tool": "turbotab",
+   "task": "cold",
+   "correctMs": 662.449458,
+   "answerBytes": 1072
+  },
+  {
+   "tool": "turbotab",
+   "task": "table",
+   "openMs": 125.75987500000008,
+   "lookMs": 7.143374999999992,
+   "lookBytes": 1989,
+   "actMs": 25.501499999999965,
+   "calls": 1,
+   "answerBytes": 110,
+   "rightFirstTime": true,
+   "extraLooks": 0,
+   "right": true,
+   "correctMs": 25.501499999999965
+  },
+  {
+   "tool": "turbotab",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "turbotab",
+     "mb": 3.296875
+    },
+    {
+     "program": "sh",
+     "mb": 2.234375
+    }
+   ]
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "cold",
+   "correctMs": 741.740708,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "table",
+   "openMs": 739.948,
+   "lookMs": 523.3038330000002,
+   "lookBytes": 1498676,
+   "actMs": 1076.2750409999999,
+   "calls": 2,
+   "answerBytes": 1498673,
+   "rightFirstTime": true,
+   "extraLooks": 0,
+   "right": true,
+   "correctMs": 1076.2750409999999
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "node",
+     "mb": 261.21875
+    }
+   ]
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "cold",
+   "correctMs": 649.317625,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "table",
+   "openMs": 643.96775,
+   "lookMs": 440.51083300000005,
+   "lookBytes": 1498676,
+   "actMs": 484.93391599999995,
+   "calls": 2,
+   "answerBytes": 1498676,
+   "rightFirstTime": false,
+   "extraLooks": 1,
+   "right": true,
+   "correctMs": 912.5928750000003
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "node",
+     "mb": 294.75
+    }
+   ]
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "cold",
+   "correctMs": 1174.6240410138853,
+   "answerBytes": 1583,
+   "error": null
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "table",
+   "openMs": 3774.348542036023,
+   "lookMs": 4080.33595897723,
+   "lookBytes": 9298,
+   "actMs": 4435.463791014627,
+   "calls": 1,
+   "answerBytes": 9295,
+   "rightFirstTime": true,
+   "error": null,
+   "extraLooks": 0,
+   "right": true,
+   "correctMs": 4435.463791014627
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "python",
+     "mb": 909.1875
+    }
+   ]
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "cold",
+   "correctMs": 2120.497166,
+   "answerBytes": 4137
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "table",
+   "openMs": 3606.919708,
+   "lookMs": 2124.253917,
+   "lookBytes": 1279993,
+   "actMs": 3385.5712920000005,
+   "calls": 1,
+   "answerBytes": 1280010,
+   "rightFirstTime": true,
+   "extraLooks": 0,
+   "right": true,
+   "correctMs": 3385.5712920000005
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "agent-browser",
+     "mb": 391.328125
+    }
+   ]
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "cold",
+   "correctMs": 805.4575,
+   "answerBytes": 3187
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "table",
+   "openMs": 2433.951208,
+   "lookMs": 2120.2681669999997,
+   "lookBytes": 815202,
+   "actMs": 2354.425542,
+   "calls": 1,
+   "answerBytes": 815253,
+   "rightFirstTime": true,
+   "extraLooks": 0,
+   "right": true,
+   "correctMs": 2354.425542
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "chrome-devtools-mcp",
+     "mb": 642.0625
+    }
+   ]
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "cold",
+   "correctMs": 1444.9674579999999,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "table",
+   "openMs": 3215.6273330000004,
+   "lookMs": 2409.8426249999993,
+   "lookBytes": 1155224,
+   "actMs": 2945.81225,
+   "calls": 1,
+   "answerBytes": 1155221,
+   "rightFirstTime": true,
+   "extraLooks": 0,
+   "right": true,
+   "correctMs": 2945.81225
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "node",
+     "mb": 241.90625
+    }
+   ]
+  },
+  {
+   "tool": "stagehand",
+   "task": "cold",
+   "correctMs": 865.036375,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "stagehand",
+   "task": "table",
+   "openMs": 2671.6888750000003,
+   "lookMs": 2422.096458,
+   "lookBytes": 1155224,
+   "actMs": 2477.108459,
+   "calls": 1,
+   "answerBytes": 1155221,
+   "rightFirstTime": true,
+   "extraLooks": 0,
+   "right": true,
+   "correctMs": 2477.108459
+  },
+  {
+   "tool": "stagehand",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "node",
+     "mb": 231.1875
+    }
+   ]
+  },
+  {
+   "tool": "agent-browser",
+   "task": "cold",
+   "correctMs": 789.100208,
+   "answerBytes": 4127
+  },
+  {
+   "tool": "agent-browser",
+   "task": "table",
+   "openMs": 2317.817,
+   "lookMs": 2108.393875,
+   "lookBytes": 1279993,
+   "actMs": 2155.8112499999997,
+   "calls": 1,
+   "answerBytes": 1280000,
+   "rightFirstTime": true,
+   "extraLooks": 0,
+   "right": true,
+   "correctMs": 2155.8112499999997
+  },
+  {
+   "tool": "agent-browser",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "agent-browser",
+     "mb": 388.421875
+    }
+   ]
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "cold",
+   "correctMs": 606.39675,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "table",
+   "openMs": 618.5885420000001,
+   "lookMs": 418.88529199999994,
+   "lookBytes": 1498676,
+   "actMs": 466.6097080000002,
+   "calls": 2,
+   "answerBytes": 1498676,
+   "rightFirstTime": false,
+   "extraLooks": 1,
+   "right": true,
+   "correctMs": 886.5551250000001
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "node",
+     "mb": 290.671875
+    }
+   ]
+  },
+  {
+   "tool": "stagehand",
+   "task": "cold",
+   "correctMs": 840.190083,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "stagehand",
+   "task": "table",
+   "openMs": 2709.549584,
+   "lookMs": 2467.856083,
+   "lookBytes": 1155224,
+   "actMs": 2577.3238329999995,
+   "calls": 1,
+   "answerBytes": 1155221,
+   "rightFirstTime": true,
+   "extraLooks": 0,
+   "right": true,
+   "correctMs": 2577.3238329999995
+  },
+  {
+   "tool": "stagehand",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "node",
+     "mb": 230.4375
+    }
+   ]
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "cold",
+   "correctMs": 641.729125,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "table",
+   "openMs": 706.798791,
+   "lookMs": 513.266042,
+   "lookBytes": 1498676,
+   "actMs": 1058.042,
+   "calls": 2,
+   "answerBytes": 1498673,
+   "rightFirstTime": true,
+   "extraLooks": 0,
+   "right": true,
+   "correctMs": 1058.042
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "node",
+     "mb": 264.25
+    }
+   ]
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "cold",
+   "correctMs": 1456.5165829999999,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "table",
+   "openMs": 3297.8226670000004,
+   "lookMs": 2517.3091670000003,
+   "lookBytes": 1155224,
+   "actMs": 3056.284958,
+   "calls": 1,
+   "answerBytes": 1155221,
+   "rightFirstTime": true,
+   "extraLooks": 0,
+   "right": true,
+   "correctMs": 3056.284958
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "node",
+     "mb": 225.390625
+    }
+   ]
+  },
+  {
+   "tool": "browser-use",
+   "task": "cold",
+   "correctMs": 926.1756659834646,
+   "answerBytes": 1482,
+   "error": null
+  },
+  {
+   "tool": "browser-use",
+   "task": "table",
+   "openMs": 12392.291624972131,
+   "lookMs": 14354.531958990265,
+   "lookBytes": 3093,
+   "actMs": 10909.59529101383,
+   "calls": 1,
+   "answerBytes": 3098,
+   "rightFirstTime": true,
+   "error": null,
+   "extraLooks": 0,
+   "right": true,
+   "correctMs": 10909.59529101383
+  },
+  {
+   "tool": "browser-use",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "python",
+     "mb": 2494.328125
+    },
+    {
+     "program": "python",
+     "mb": 224.5625
+    },
+    {
+     "program": "python",
+     "mb": 8.53125
+    }
+   ]
+  },
+  {
+   "tool": "turbotab",
+   "task": "cold",
+   "correctMs": 633.574541,
+   "answerBytes": 1072
+  },
+  {
+   "tool": "turbotab",
+   "task": "table",
+   "openMs": 127.29620800000009,
+   "lookMs": 9.406749999999988,
+   "lookBytes": 1989,
+   "actMs": 27.511375000000044,
+   "calls": 1,
+   "answerBytes": 110,
+   "rightFirstTime": true,
+   "extraLooks": 0,
+   "right": true,
+   "correctMs": 27.511375000000044
+  },
+  {
+   "tool": "turbotab",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "turbotab",
+     "mb": 3.3125
+    },
+    {
+     "program": "sh",
+     "mb": 2.21875
+    }
+   ]
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "cold",
+   "correctMs": 2131.419708,
+   "answerBytes": 4137
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "table",
+   "openMs": 3966.3860839999998,
+   "lookMs": 2483.8092909999996,
+   "lookBytes": 1279993,
+   "actMs": 3838.177167,
+   "calls": 1,
+   "answerBytes": 1280010,
+   "rightFirstTime": true,
+   "extraLooks": 0,
+   "right": true,
+   "correctMs": 3838.177167
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "agent-browser",
+     "mb": 392.359375
+    }
+   ]
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "cold",
+   "correctMs": 1459.309707977809,
+   "answerBytes": 1583,
+   "error": null
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "table",
+   "openMs": 4992.811625008471,
+   "lookMs": 5673.43450000044,
+   "lookBytes": 9303,
+   "actMs": 5858.676708012354,
+   "calls": 1,
+   "answerBytes": 9300,
+   "rightFirstTime": true,
+   "error": null,
+   "extraLooks": 0,
+   "right": true,
+   "correctMs": 5858.676708012354
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "python",
+     "mb": 917.890625
+    }
+   ]
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "cold",
+   "correctMs": 1159.93525,
+   "answerBytes": 3187
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "table",
+   "openMs": 3408.988792,
+   "lookMs": 2946.4641659999998,
+   "lookBytes": 815202,
+   "actMs": 2970.778375,
+   "calls": 1,
+   "answerBytes": 815253,
+   "rightFirstTime": true,
+   "extraLooks": 0,
+   "right": true,
+   "correctMs": 2970.778375
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "chrome-devtools-mcp",
+     "mb": 691.03125
+    }
+   ]
+  },
+  {
+   "tool": "agent-browser",
+   "task": "cold",
+   "correctMs": 964.732583,
+   "answerBytes": 4127
+  },
+  {
+   "tool": "agent-browser",
+   "task": "table",
+   "openMs": 3024.678334,
+   "lookMs": 2803.886292,
+   "lookBytes": 1279993,
+   "actMs": 2809.3657919999987,
+   "calls": 1,
+   "answerBytes": 1280000,
+   "rightFirstTime": true,
+   "extraLooks": 0,
+   "right": true,
+   "correctMs": 2809.3657919999987
+  },
+  {
+   "tool": "agent-browser",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "agent-browser",
+     "mb": 391.96875
+    }
+   ]
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "cold",
+   "correctMs": 1535.0478339823894,
+   "answerBytes": 1583,
+   "error": null
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "table",
+   "openMs": 4622.230125009082,
+   "lookMs": 4771.277207997628,
+   "lookBytes": 9302,
+   "actMs": 4516.426124959253,
+   "calls": 1,
+   "answerBytes": 9299,
+   "rightFirstTime": true,
+   "error": null,
+   "extraLooks": 0,
+   "right": true,
+   "correctMs": 4516.426124959253
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "python",
+     "mb": 916.90625
+    }
+   ]
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "cold",
+   "correctMs": 682.7454580000001,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "table",
+   "openMs": 674.198291,
+   "lookMs": 477.1326250000002,
+   "lookBytes": 1498676,
+   "actMs": 1024.026458,
+   "calls": 2,
+   "answerBytes": 1498673,
+   "rightFirstTime": true,
+   "extraLooks": 0,
+   "right": true,
+   "correctMs": 1024.026458
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "node",
+     "mb": 259.953125
+    }
+   ]
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "cold",
+   "correctMs": 2068.349958,
+   "answerBytes": 4137
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "table",
+   "openMs": 3584.2902499999996,
+   "lookMs": 2143.0789589999995,
+   "lookBytes": 1279993,
+   "actMs": 3380.5460829999993,
+   "calls": 1,
+   "answerBytes": 1280010,
+   "rightFirstTime": true,
+   "extraLooks": 0,
+   "right": true,
+   "correctMs": 3380.5460829999993
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "agent-browser",
+     "mb": 384.15625
+    }
+   ]
+  },
+  {
+   "tool": "stagehand",
+   "task": "cold",
+   "correctMs": 928.5234999999999,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "stagehand",
+   "task": "table",
+   "openMs": 2928.81225,
+   "lookMs": 2754.0146250000003,
+   "lookBytes": 1155224,
+   "actMs": 2618.9951249999995,
+   "calls": 1,
+   "answerBytes": 1155221,
+   "rightFirstTime": true,
+   "extraLooks": 0,
+   "right": true,
+   "correctMs": 2618.9951249999995
+  },
+  {
+   "tool": "stagehand",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "node",
+     "mb": 242.8125
+    }
+   ]
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "cold",
+   "correctMs": 1418.5962909999998,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "table",
+   "openMs": 3296.331084,
+   "lookMs": 2617.4161250000006,
+   "lookBytes": 1155224,
+   "actMs": 3048.7665830000005,
+   "calls": 1,
+   "answerBytes": 1155221,
+   "rightFirstTime": true,
+   "extraLooks": 0,
+   "right": true,
+   "correctMs": 3048.7665830000005
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "node",
+     "mb": 241.4375
+    }
+   ]
+  },
+  {
+   "tool": "browser-use",
+   "task": "cold",
+   "correctMs": 917.757041985169,
+   "answerBytes": 1482,
+   "error": null
+  },
+  {
+   "tool": "browser-use",
+   "task": "table",
+   "openMs": 11843.756499991287,
+   "lookMs": 8725.717124994844,
+   "lookBytes": 3093,
+   "actMs": 9730.40595796192,
+   "calls": 1,
+   "answerBytes": 3098,
+   "rightFirstTime": true,
+   "error": null,
+   "extraLooks": 0,
+   "right": true,
+   "correctMs": 9730.40595796192
+  },
+  {
+   "tool": "browser-use",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "python",
+     "mb": 2494.9375
+    },
+    {
+     "program": "python",
+     "mb": 242.453125
+    },
+    {
+     "program": "python",
+     "mb": 8.796875
+    }
+   ]
+  },
+  {
+   "tool": "turbotab",
+   "task": "cold",
+   "correctMs": 560.573542,
+   "answerBytes": 1072
+  },
+  {
+   "tool": "turbotab",
+   "task": "table",
+   "openMs": 107.97291700000005,
+   "lookMs": 6.012916000000018,
+   "lookBytes": 1989,
+   "actMs": 22.150666,
+   "calls": 1,
+   "answerBytes": 110,
+   "rightFirstTime": true,
+   "extraLooks": 0,
+   "right": true,
+   "correctMs": 22.150666
+  },
+  {
+   "tool": "turbotab",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "turbotab",
+     "mb": 3.328125
+    },
+    {
+     "program": "sh",
+     "mb": 2.21875
+    }
+   ]
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "cold",
+   "correctMs": 610.862292,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "table",
+   "openMs": 605.1539169999999,
+   "lookMs": 413.5435,
+   "lookBytes": 1498676,
+   "actMs": 462.9629160000002,
+   "calls": 2,
+   "answerBytes": 1498676,
+   "rightFirstTime": false,
+   "extraLooks": 1,
+   "right": true,
+   "correctMs": 869.3551239999999
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "node",
+     "mb": 275.09375
+    }
+   ]
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "cold",
+   "correctMs": 808.6777920000001,
+   "answerBytes": 3187
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "table",
+   "openMs": 2378.1819579999997,
+   "lookMs": 2157.8080419999997,
+   "lookBytes": 815202,
+   "actMs": 2379.858625,
+   "calls": 1,
+   "answerBytes": 815253,
+   "rightFirstTime": true,
+   "extraLooks": 0,
+   "right": true,
+   "correctMs": 2379.858625
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "chrome-devtools-mcp",
+     "mb": 644.65625
+    }
+   ]
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "cold",
+   "correctMs": 620.268125,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "table",
+   "openMs": 626.056459,
+   "lookMs": 420.67545800000016,
+   "lookBytes": 1498676,
+   "actMs": 1014.750292,
+   "calls": 2,
+   "answerBytes": 1498673,
+   "rightFirstTime": true,
+   "extraLooks": 0,
+   "right": true,
+   "correctMs": 1014.750292
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "node",
+     "mb": 258.640625
+    }
+   ]
+  },
+  {
+   "tool": "browser-use",
+   "task": "cold",
+   "correctMs": 919.3068330059759,
+   "answerBytes": 1482,
+   "error": null
+  },
+  {
+   "tool": "browser-use",
+   "task": "table",
+   "openMs": 10406.90929198172,
+   "lookMs": 10011.751167010516,
+   "lookBytes": 3093,
+   "actMs": 12015.29687497532,
+   "calls": 1,
+   "answerBytes": 3098,
+   "rightFirstTime": true,
+   "error": null,
+   "extraLooks": 0,
+   "right": true,
+   "correctMs": 12015.29687497532
+  },
+  {
+   "tool": "browser-use",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "python",
+     "mb": 2491.984375
+    },
+    {
+     "program": "python",
+     "mb": 203.125
+    },
+    {
+     "program": "python",
+     "mb": 8.53125
+    }
+   ]
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "cold",
+   "correctMs": 920.363416,
+   "answerBytes": 3187
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "table",
+   "openMs": 2443.2475830000003,
+   "lookMs": 2171.03975,
+   "lookBytes": 815202,
+   "actMs": 2620.941417,
+   "calls": 1,
+   "answerBytes": 815253,
+   "rightFirstTime": true,
+   "extraLooks": 0,
+   "right": true,
+   "correctMs": 2620.941417
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "chrome-devtools-mcp",
+     "mb": 672.546875
+    }
+   ]
+  },
+  {
+   "tool": "agent-browser",
+   "task": "cold",
+   "correctMs": 950.1365,
+   "answerBytes": 4127
+  },
+  {
+   "tool": "agent-browser",
+   "task": "table",
+   "openMs": 2513.694833,
+   "lookMs": 2187.8396660000003,
+   "lookBytes": 1279993,
+   "actMs": 2234.054209,
+   "calls": 1,
+   "answerBytes": 1280000,
+   "rightFirstTime": true,
+   "extraLooks": 0,
+   "right": true,
+   "correctMs": 2234.054209
+  },
+  {
+   "tool": "agent-browser",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "agent-browser",
+     "mb": 380.765625
+    }
+   ]
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "cold",
+   "correctMs": 2094.5192089999996,
+   "answerBytes": 4137
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "table",
+   "openMs": 3586.6679590000003,
+   "lookMs": 2143.3162079999993,
+   "lookBytes": 1279993,
+   "actMs": 3391.7720830000007,
+   "calls": 1,
+   "answerBytes": 1280010,
+   "rightFirstTime": true,
+   "extraLooks": 0,
+   "right": true,
+   "correctMs": 3391.7720830000007
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "agent-browser",
+     "mb": 389.375
+    }
+   ]
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "cold",
+   "correctMs": 1381.640917,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "table",
+   "openMs": 3212.0067500000005,
+   "lookMs": 2597.1457500000006,
+   "lookBytes": 1155224,
+   "actMs": 3010.227917,
+   "calls": 1,
+   "answerBytes": 1155221,
+   "rightFirstTime": true,
+   "extraLooks": 0,
+   "right": true,
+   "correctMs": 3010.227917
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "node",
+     "mb": 240.9375
+    }
+   ]
+  },
+  {
+   "tool": "stagehand",
+   "task": "cold",
+   "correctMs": 915.042708,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "stagehand",
+   "task": "table",
+   "openMs": 2725.533958,
+   "lookMs": 2478.8495420000004,
+   "lookBytes": 1155224,
+   "actMs": 2526.8992499999995,
+   "calls": 1,
+   "answerBytes": 1155221,
+   "rightFirstTime": true,
+   "extraLooks": 0,
+   "right": true,
+   "correctMs": 2526.8992499999995
+  },
+  {
+   "tool": "stagehand",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "node",
+     "mb": 229.5625
+    }
+   ]
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "cold",
+   "correctMs": 1106.5477500087582,
+   "answerBytes": 1583,
+   "error": null
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "table",
+   "openMs": 3592.110708996188,
+   "lookMs": 3942.221667035483,
+   "lookBytes": 9302,
+   "actMs": 4292.781999974977,
+   "calls": 1,
+   "answerBytes": 9299,
+   "rightFirstTime": true,
+   "error": null,
+   "extraLooks": 0,
+   "right": true,
+   "correctMs": 4292.781999974977
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "python",
+     "mb": 908.953125
+    }
+   ]
+  },
+  {
+   "tool": "turbotab",
+   "task": "cold",
+   "correctMs": 542.189542,
+   "answerBytes": 1072
+  },
+  {
+   "tool": "turbotab",
+   "task": "table",
+   "openMs": 110.43291700000009,
+   "lookMs": 5.992417000000046,
+   "lookBytes": 1989,
+   "actMs": 22.10095799999999,
+   "calls": 1,
+   "answerBytes": 110,
+   "rightFirstTime": true,
+   "extraLooks": 0,
+   "right": true,
+   "correctMs": 22.10095799999999
+  },
+  {
+   "tool": "turbotab",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "turbotab",
+     "mb": 3.296875
+    },
+    {
+     "program": "sh",
+     "mb": 2.21875
+    }
+   ]
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "cold",
+   "correctMs": 593.994417,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "table",
+   "openMs": 612.3450409999999,
+   "lookMs": 414.31783300000006,
+   "lookBytes": 1498676,
+   "actMs": 470.41595899999993,
+   "calls": 2,
+   "answerBytes": 1498676,
+   "rightFirstTime": false,
+   "extraLooks": 1,
+   "right": true,
+   "correctMs": 881.8555419999998
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "node",
+     "mb": 275.6875
+    }
+   ]
+  },
+  {
+   "tool": "browser-use",
+   "task": "cold",
+   "correctMs": 929.0977499913424,
+   "answerBytes": 1482,
+   "error": null
+  },
+  {
+   "tool": "browser-use",
+   "task": "table",
+   "openMs": 9532.125041994732,
+   "lookMs": 9204.786040994804,
+   "lookBytes": 3093,
+   "actMs": 10589.73100001458,
+   "calls": 1,
+   "answerBytes": 3098,
+   "rightFirstTime": true,
+   "error": null,
+   "extraLooks": 0,
+   "right": true,
+   "correctMs": 10589.73100001458
+  },
+  {
+   "tool": "browser-use",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "python",
+     "mb": 2499.546875
+    },
+    {
+     "program": "python",
+     "mb": 290.953125
+    },
+    {
+     "program": "python",
+     "mb": 17.390625
+    }
+   ]
+  },
+  {
+   "tool": "agent-browser",
+   "task": "cold",
+   "correctMs": 847.168709,
+   "answerBytes": 4127
+  },
+  {
+   "tool": "agent-browser",
+   "task": "table",
+   "openMs": 2311.978667,
+   "lookMs": 2106.254,
+   "lookBytes": 1279993,
+   "actMs": 2145.6009169999998,
+   "calls": 1,
+   "answerBytes": 1280000,
+   "rightFirstTime": true,
+   "extraLooks": 0,
+   "right": true,
+   "correctMs": 2145.6009169999998
+  },
+  {
+   "tool": "agent-browser",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "agent-browser",
+     "mb": 388.25
+    }
+   ]
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "cold",
+   "correctMs": 1072.0810419879854,
+   "answerBytes": 1583,
+   "error": null
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "table",
+   "openMs": 3576.956707984209,
+   "lookMs": 3864.3121250206605,
+   "lookBytes": 9306,
+   "actMs": 4348.473041958641,
+   "calls": 1,
+   "answerBytes": 9303,
+   "rightFirstTime": true,
+   "error": null,
+   "extraLooks": 0,
+   "right": true,
+   "correctMs": 4348.473041958641
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "python",
+     "mb": 909
+    }
+   ]
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "cold",
+   "correctMs": 631.736625,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "table",
+   "openMs": 653.0906669999999,
+   "lookMs": 444.7523749999998,
+   "lookBytes": 1498676,
+   "actMs": 488.3779999999997,
+   "calls": 2,
+   "answerBytes": 1498676,
+   "rightFirstTime": false,
+   "extraLooks": 1,
+   "right": true,
+   "correctMs": 900.1566669999997
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "node",
+     "mb": 294.515625
+    }
+   ]
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "cold",
+   "correctMs": 1506.3321250000001,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "table",
+   "openMs": 3212.9804999999997,
+   "lookMs": 2560.5540419999998,
+   "lookBytes": 1155224,
+   "actMs": 2947.604875000001,
+   "calls": 1,
+   "answerBytes": 1155221,
+   "rightFirstTime": true,
+   "extraLooks": 0,
+   "right": true,
+   "correctMs": 2947.604875000001
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "node",
+     "mb": 244.6875
+    }
+   ]
+  },
+  {
+   "tool": "turbotab",
+   "task": "cold",
+   "correctMs": 502.249667,
+   "answerBytes": 1072
+  },
+  {
+   "tool": "turbotab",
+   "task": "table",
+   "openMs": 113.00395800000001,
+   "lookMs": 6.675583999999958,
+   "lookBytes": 1989,
+   "actMs": 22.750166000000036,
+   "calls": 1,
+   "answerBytes": 110,
+   "rightFirstTime": true,
+   "extraLooks": 0,
+   "right": true,
+   "correctMs": 22.750166000000036
+  },
+  {
+   "tool": "turbotab",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "turbotab",
+     "mb": 3.296875
+    },
+    {
+     "program": "sh",
+     "mb": 2.21875
+    }
+   ]
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "cold",
+   "correctMs": 2079.223292,
+   "answerBytes": 4137
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "table",
+   "openMs": 3530.080458,
+   "lookMs": 2087.8569589999997,
+   "lookBytes": 1279993,
+   "actMs": 3311.4659169999995,
+   "calls": 1,
+   "answerBytes": 1280010,
+   "rightFirstTime": true,
+   "extraLooks": 0,
+   "right": true,
+   "correctMs": 3311.4659169999995
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "agent-browser",
+     "mb": 387.203125
+    }
+   ]
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "cold",
+   "correctMs": 603.8283329999999,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "table",
+   "openMs": 613.4567499999999,
+   "lookMs": 424.499,
+   "lookBytes": 1498676,
+   "actMs": 1059.755459,
+   "calls": 2,
+   "answerBytes": 1498673,
+   "rightFirstTime": true,
+   "extraLooks": 0,
+   "right": true,
+   "correctMs": 1059.755459
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "node",
+     "mb": 216.0625
+    }
+   ]
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "cold",
+   "correctMs": 820.172084,
+   "answerBytes": 3187
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "table",
+   "openMs": 2343.384125,
+   "lookMs": 2063.903125,
+   "lookBytes": 815202,
+   "actMs": 2328.2743329999994,
+   "calls": 1,
+   "answerBytes": 815253,
+   "rightFirstTime": true,
+   "extraLooks": 0,
+   "right": true,
+   "correctMs": 2328.2743329999994
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "chrome-devtools-mcp",
+     "mb": 664.5
+    }
+   ]
+  },
+  {
+   "tool": "stagehand",
+   "task": "cold",
+   "correctMs": 862.5007919999999,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "stagehand",
+   "task": "table",
+   "openMs": 2664.446416,
+   "lookMs": 2416.791459,
+   "lookBytes": 1155224,
+   "actMs": 2480.4905830000007,
+   "calls": 1,
+   "answerBytes": 1155221,
+   "rightFirstTime": true,
+   "extraLooks": 0,
+   "right": true,
+   "correctMs": 2480.4905830000007
+  },
+  {
+   "tool": "stagehand",
+   "task": "memory",
+   "processes": [
+    {
+     "program": "node",
+     "mb": 231.5625
+    }
+   ]
+  }
+ ]
+}

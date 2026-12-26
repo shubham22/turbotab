@@ -1,0 +1,2495 @@
+{
+ "mode": "cold",
+ "began": "2026-12-25T22:34:49.203Z",
+ "finished": "2026-12-25T22:42:12.003Z",
+ "browser": "Google Chrome for Testing 149.0.7827.55",
+ "node": "v24.19.0",
+ "rounds": 40,
+ "repeat": 0,
+ "framesBefore": 61,
+ "framesAfter": 61,
+ "loadBefore": 2.24755859375,
+ "loadAfter": 11.9228515625,
+ "samples": [
+  {
+   "tool": "browser-use-classic",
+   "task": "cold",
+   "correctMs": 992.9464159649797,
+   "answerBytes": 1583,
+   "error": null
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "cold",
+   "correctMs": 600.207125,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "cold",
+   "correctMs": 1341.581542,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "agent-browser",
+   "task": "cold",
+   "correctMs": 785.601459,
+   "answerBytes": 4127
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "cold",
+   "correctMs": 770.129666,
+   "answerBytes": 3187
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "cold",
+   "correctMs": 596.458167,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "cold",
+   "correctMs": 2074.6030419999997,
+   "answerBytes": 4137
+  },
+  {
+   "tool": "turbotab",
+   "task": "cold",
+   "correctMs": 527.112417,
+   "answerBytes": 1072
+  },
+  {
+   "tool": "browser-use",
+   "task": "cold",
+   "correctMs": 710.1537500275299,
+   "answerBytes": 1482,
+   "error": null
+  },
+  {
+   "tool": "stagehand",
+   "task": "cold",
+   "correctMs": 913.000042,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "turbotab",
+   "task": "cold",
+   "correctMs": 510.22762500000005,
+   "answerBytes": 1072
+  },
+  {
+   "tool": "stagehand",
+   "task": "cold",
+   "correctMs": 858.835125,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "browser-use",
+   "task": "cold",
+   "correctMs": 695.9022079827264,
+   "answerBytes": 1482,
+   "error": null
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "cold",
+   "correctMs": 2084.939708,
+   "answerBytes": 4137
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "cold",
+   "correctMs": 598.029,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "cold",
+   "correctMs": 987.2048330144025,
+   "answerBytes": 1583,
+   "error": null
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "cold",
+   "correctMs": 594.147583,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "cold",
+   "correctMs": 774.527833,
+   "answerBytes": 3187
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "cold",
+   "correctMs": 1395.0964170000002,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "agent-browser",
+   "task": "cold",
+   "correctMs": 794.562959,
+   "answerBytes": 4127
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "cold",
+   "correctMs": 988.4165410185233,
+   "answerBytes": 1583,
+   "error": null
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "cold",
+   "correctMs": 580.043042,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "agent-browser",
+   "task": "cold",
+   "correctMs": 784.870041,
+   "answerBytes": 4127
+  },
+  {
+   "tool": "stagehand",
+   "task": "cold",
+   "correctMs": 877.586459,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "cold",
+   "correctMs": 595.220375,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "cold",
+   "correctMs": 1346.7729169999998,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "turbotab",
+   "task": "cold",
+   "correctMs": 516.7195,
+   "answerBytes": 1072
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "cold",
+   "correctMs": 2069.752916,
+   "answerBytes": 4137
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "cold",
+   "correctMs": 764.8322079999999,
+   "answerBytes": 3187
+  },
+  {
+   "tool": "browser-use",
+   "task": "cold",
+   "correctMs": 699.9323329655454,
+   "answerBytes": 1482,
+   "error": null
+  },
+  {
+   "tool": "agent-browser",
+   "task": "cold",
+   "correctMs": 781.74275,
+   "answerBytes": 4127
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "cold",
+   "correctMs": 2080.0625840000002,
+   "answerBytes": 4137
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "cold",
+   "correctMs": 782.785875,
+   "answerBytes": 3187
+  },
+  {
+   "tool": "turbotab",
+   "task": "cold",
+   "correctMs": 507.60845900000004,
+   "answerBytes": 1072
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "cold",
+   "correctMs": 587.414875,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "stagehand",
+   "task": "cold",
+   "correctMs": 826.4784589999999,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "browser-use",
+   "task": "cold",
+   "correctMs": 889.3472499912605,
+   "answerBytes": 1482,
+   "error": null
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "cold",
+   "correctMs": 589,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "cold",
+   "correctMs": 1366.717625,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "cold",
+   "correctMs": 966.2904589786194,
+   "answerBytes": 1583,
+   "error": null
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "cold",
+   "correctMs": 2118.351417,
+   "answerBytes": 4137
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "cold",
+   "correctMs": 584.577042,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "cold",
+   "correctMs": 771.401834,
+   "answerBytes": 3187
+  },
+  {
+   "tool": "stagehand",
+   "task": "cold",
+   "correctMs": 818.898875,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "turbotab",
+   "task": "cold",
+   "correctMs": 519.014083,
+   "answerBytes": 1072
+  },
+  {
+   "tool": "browser-use",
+   "task": "cold",
+   "correctMs": 703.9511250331998,
+   "answerBytes": 1482,
+   "error": null
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "cold",
+   "correctMs": 1392.821,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "cold",
+   "correctMs": 990.3604590217583,
+   "answerBytes": 1583,
+   "error": null
+  },
+  {
+   "tool": "agent-browser",
+   "task": "cold",
+   "correctMs": 791.6291669999999,
+   "answerBytes": 4127
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "cold",
+   "correctMs": 593.647875,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "cold",
+   "correctMs": 580.977,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "cold",
+   "correctMs": 589.5104160000001,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "cold",
+   "correctMs": 2065.77825,
+   "answerBytes": 4137
+  },
+  {
+   "tool": "agent-browser",
+   "task": "cold",
+   "correctMs": 786.1792089999999,
+   "answerBytes": 4127
+  },
+  {
+   "tool": "browser-use",
+   "task": "cold",
+   "correctMs": 700.0732090091333,
+   "answerBytes": 1482,
+   "error": null
+  },
+  {
+   "tool": "stagehand",
+   "task": "cold",
+   "correctMs": 829.6292080000001,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "cold",
+   "correctMs": 773.2352080000001,
+   "answerBytes": 3187
+  },
+  {
+   "tool": "turbotab",
+   "task": "cold",
+   "correctMs": 518.083708,
+   "answerBytes": 1072
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "cold",
+   "correctMs": 1364.4219999999998,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "cold",
+   "correctMs": 970.007625001017,
+   "answerBytes": 1583,
+   "error": null
+  },
+  {
+   "tool": "browser-use",
+   "task": "cold",
+   "correctMs": 907.9309169901535,
+   "answerBytes": 1482,
+   "error": null
+  },
+  {
+   "tool": "stagehand",
+   "task": "cold",
+   "correctMs": 848.9729590000001,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "agent-browser",
+   "task": "cold",
+   "correctMs": 786.566958,
+   "answerBytes": 4127
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "cold",
+   "correctMs": 595.580833,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "cold",
+   "correctMs": 2105.837375,
+   "answerBytes": 4137
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "cold",
+   "correctMs": 1345.991375,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "cold",
+   "correctMs": 780.017208,
+   "answerBytes": 3187
+  },
+  {
+   "tool": "turbotab",
+   "task": "cold",
+   "correctMs": 528.5754169999999,
+   "answerBytes": 1072
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "cold",
+   "correctMs": 587.694708,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "cold",
+   "correctMs": 984.4432920217514,
+   "answerBytes": 1583,
+   "error": null
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "cold",
+   "correctMs": 2079.5175000000004,
+   "answerBytes": 4137
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "cold",
+   "correctMs": 983.6023750249296,
+   "answerBytes": 1583,
+   "error": null
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "cold",
+   "correctMs": 1381.0355,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "cold",
+   "correctMs": 598.961333,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "cold",
+   "correctMs": 576.769583,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "turbotab",
+   "task": "cold",
+   "correctMs": 505.23341700000003,
+   "answerBytes": 1072
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "cold",
+   "correctMs": 782.771167,
+   "answerBytes": 3187
+  },
+  {
+   "tool": "stagehand",
+   "task": "cold",
+   "correctMs": 838.292,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "agent-browser",
+   "task": "cold",
+   "correctMs": 776.262167,
+   "answerBytes": 4127
+  },
+  {
+   "tool": "browser-use",
+   "task": "cold",
+   "correctMs": 699.1507910424843,
+   "answerBytes": 1482,
+   "error": null
+  },
+  {
+   "tool": "browser-use",
+   "task": "cold",
+   "correctMs": 912.5158750102855,
+   "answerBytes": 1482,
+   "error": null
+  },
+  {
+   "tool": "stagehand",
+   "task": "cold",
+   "correctMs": 862.0365830000001,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "agent-browser",
+   "task": "cold",
+   "correctMs": 780.465666,
+   "answerBytes": 4127
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "cold",
+   "correctMs": 2065.649125,
+   "answerBytes": 4137
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "cold",
+   "correctMs": 1365.117375,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "cold",
+   "correctMs": 589.575333,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "cold",
+   "correctMs": 990.1633749832399,
+   "answerBytes": 1583,
+   "error": null
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "cold",
+   "correctMs": 615.872584,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "cold",
+   "correctMs": 778.1374589999999,
+   "answerBytes": 3187
+  },
+  {
+   "tool": "turbotab",
+   "task": "cold",
+   "correctMs": 519.202584,
+   "answerBytes": 1072
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "cold",
+   "correctMs": 1351.637083,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "cold",
+   "correctMs": 972.3793329903856,
+   "answerBytes": 1583,
+   "error": null
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "cold",
+   "correctMs": 611.043125,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "cold",
+   "correctMs": 777.948709,
+   "answerBytes": 3187
+  },
+  {
+   "tool": "agent-browser",
+   "task": "cold",
+   "correctMs": 782.6105,
+   "answerBytes": 4127
+  },
+  {
+   "tool": "turbotab",
+   "task": "cold",
+   "correctMs": 524.643166,
+   "answerBytes": 1072
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "cold",
+   "correctMs": 2194.895458,
+   "answerBytes": 4137
+  },
+  {
+   "tool": "stagehand",
+   "task": "cold",
+   "correctMs": 855.851125,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "cold",
+   "correctMs": 609.087292,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "browser-use",
+   "task": "cold",
+   "correctMs": 917.1952909673564,
+   "answerBytes": 1482,
+   "error": null
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "cold",
+   "correctMs": 2069.060417,
+   "answerBytes": 4137
+  },
+  {
+   "tool": "turbotab",
+   "task": "cold",
+   "correctMs": 523.167875,
+   "answerBytes": 1072
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "cold",
+   "correctMs": 591.787584,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "cold",
+   "correctMs": 604.844666,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "cold",
+   "correctMs": 773.0689580000001,
+   "answerBytes": 3187
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "cold",
+   "correctMs": 1402.652583,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "stagehand",
+   "task": "cold",
+   "correctMs": 850.079125,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "agent-browser",
+   "task": "cold",
+   "correctMs": 767.5695420000001,
+   "answerBytes": 4127
+  },
+  {
+   "tool": "browser-use",
+   "task": "cold",
+   "correctMs": 921.4892080053687,
+   "answerBytes": 1482,
+   "error": null
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "cold",
+   "correctMs": 975.5577499745414,
+   "answerBytes": 1583,
+   "error": null
+  },
+  {
+   "tool": "stagehand",
+   "task": "cold",
+   "correctMs": 836.424083,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "agent-browser",
+   "task": "cold",
+   "correctMs": 774.3268340000001,
+   "answerBytes": 4127
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "cold",
+   "correctMs": 1352.009667,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "cold",
+   "correctMs": 988.6193329584785,
+   "answerBytes": 1583,
+   "error": null
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "cold",
+   "correctMs": 781.874834,
+   "answerBytes": 3187
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "cold",
+   "correctMs": 2062.1942919999997,
+   "answerBytes": 4137
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "cold",
+   "correctMs": 649.086333,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "browser-use",
+   "task": "cold",
+   "correctMs": 718.6269590165466,
+   "answerBytes": 1482,
+   "error": null
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "cold",
+   "correctMs": 619.5321250000001,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "turbotab",
+   "task": "cold",
+   "correctMs": 528.348916,
+   "answerBytes": 1072
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "cold",
+   "correctMs": 789.798125,
+   "answerBytes": 3187
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "cold",
+   "correctMs": 600.314583,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "cold",
+   "correctMs": 2095.364708,
+   "answerBytes": 4137
+  },
+  {
+   "tool": "turbotab",
+   "task": "cold",
+   "correctMs": 528.219958,
+   "answerBytes": 1072
+  },
+  {
+   "tool": "browser-use",
+   "task": "cold",
+   "correctMs": 722.7608329849318,
+   "answerBytes": 1482,
+   "error": null
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "cold",
+   "correctMs": 1078.8962080259807,
+   "answerBytes": 1583,
+   "error": null
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "cold",
+   "correctMs": 629.0055,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "agent-browser",
+   "task": "cold",
+   "correctMs": 779.295209,
+   "answerBytes": 4127
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "cold",
+   "correctMs": 1461.337958,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "stagehand",
+   "task": "cold",
+   "correctMs": 929.3654170000001,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "cold",
+   "correctMs": 844.971625,
+   "answerBytes": 3187
+  },
+  {
+   "tool": "turbotab",
+   "task": "cold",
+   "correctMs": 535.381167,
+   "answerBytes": 1072
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "cold",
+   "correctMs": 1389.373541,
+   "answerBytes": 4932
+  },
+  {
+   "tool": "stagehand",
+   "task": "cold",
+   "correctMs": 865.392167,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "cold",
+   "correctMs": 601.89275,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "cold",
+   "correctMs": 2104.270125,
+   "answerBytes": 4137
+  },
+  {
+   "tool": "agent-browser",
+   "task": "cold",
+   "correctMs": 793.542167,
+   "answerBytes": 4127
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "cold",
+   "correctMs": 981.7511250148527,
+   "answerBytes": 1583,
+   "error": null
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "cold",
+   "correctMs": 619.120625,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "browser-use",
+   "task": "cold",
+   "correctMs": 902.1723750047386,
+   "answerBytes": 1482,
+   "error": null
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "cold",
+   "correctMs": 583.120041,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "cold",
+   "correctMs": 976.5550839947537,
+   "answerBytes": 1583,
+   "error": null
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "cold",
+   "correctMs": 1350.909083,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "stagehand",
+   "task": "cold",
+   "correctMs": 950.124417,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "cold",
+   "correctMs": 826.8412089999999,
+   "answerBytes": 3187
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "cold",
+   "correctMs": 2151.700875,
+   "answerBytes": 4137
+  },
+  {
+   "tool": "turbotab",
+   "task": "cold",
+   "correctMs": 553.632,
+   "answerBytes": 1072
+  },
+  {
+   "tool": "agent-browser",
+   "task": "cold",
+   "correctMs": 839.159334,
+   "answerBytes": 4127
+  },
+  {
+   "tool": "browser-use",
+   "task": "cold",
+   "correctMs": 902.5829170132056,
+   "answerBytes": 1482,
+   "error": null
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "cold",
+   "correctMs": 685.2323339999999,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "cold",
+   "correctMs": 1439.328625,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "cold",
+   "correctMs": 800.26275,
+   "answerBytes": 3187
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "cold",
+   "correctMs": 590.741375,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "cold",
+   "correctMs": 611.5355,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "cold",
+   "correctMs": 1059.2947080149315,
+   "answerBytes": 1583,
+   "error": null
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "cold",
+   "correctMs": 2090.420584,
+   "answerBytes": 4137
+  },
+  {
+   "tool": "stagehand",
+   "task": "cold",
+   "correctMs": 904.6436249999999,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "agent-browser",
+   "task": "cold",
+   "correctMs": 850.3055420000001,
+   "answerBytes": 4127
+  },
+  {
+   "tool": "browser-use",
+   "task": "cold",
+   "correctMs": 961.9530829950236,
+   "answerBytes": 1482,
+   "error": null
+  },
+  {
+   "tool": "turbotab",
+   "task": "cold",
+   "correctMs": 601.619792,
+   "answerBytes": 1072
+  },
+  {
+   "tool": "turbotab",
+   "task": "cold",
+   "correctMs": 535.635375,
+   "answerBytes": 1072
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "cold",
+   "correctMs": 1181.4974170411006,
+   "answerBytes": 1583,
+   "error": null
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "cold",
+   "correctMs": 690.4153329999999,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "browser-use",
+   "task": "cold",
+   "correctMs": 914.8120830068365,
+   "answerBytes": 1482,
+   "error": null
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "cold",
+   "correctMs": 2110.905375,
+   "answerBytes": 4137
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "cold",
+   "correctMs": 675.525959,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "agent-browser",
+   "task": "cold",
+   "correctMs": 925.780125,
+   "answerBytes": 4127
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "cold",
+   "correctMs": 1477.0189169999999,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "cold",
+   "correctMs": 906.330875,
+   "answerBytes": 3187
+  },
+  {
+   "tool": "stagehand",
+   "task": "cold",
+   "correctMs": 1003.2941669999999,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "cold",
+   "correctMs": 765.778625,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "browser-use",
+   "task": "cold",
+   "correctMs": 978.2299579819664,
+   "answerBytes": 1482,
+   "error": null
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "cold",
+   "correctMs": 1438.286917,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "cold",
+   "correctMs": 2262.4445419999997,
+   "answerBytes": 4137
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "cold",
+   "correctMs": 917.605458,
+   "answerBytes": 3187
+  },
+  {
+   "tool": "stagehand",
+   "task": "cold",
+   "correctMs": 916.238334,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "agent-browser",
+   "task": "cold",
+   "correctMs": 952.156875,
+   "answerBytes": 4127
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "cold",
+   "correctMs": 738.0989999999999,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "cold",
+   "correctMs": 1359.1179589857347,
+   "answerBytes": 1583,
+   "error": null
+  },
+  {
+   "tool": "turbotab",
+   "task": "cold",
+   "correctMs": 573.722125,
+   "answerBytes": 1072
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "cold",
+   "correctMs": 1483.686041,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "cold",
+   "correctMs": 2175.220083,
+   "answerBytes": 4137
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "cold",
+   "correctMs": 771.2266659999999,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "cold",
+   "correctMs": 1245.3157500131056,
+   "answerBytes": 1583,
+   "error": null
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "cold",
+   "correctMs": 927.4735000000001,
+   "answerBytes": 3187
+  },
+  {
+   "tool": "stagehand",
+   "task": "cold",
+   "correctMs": 938.905375,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "agent-browser",
+   "task": "cold",
+   "correctMs": 973.240041,
+   "answerBytes": 4127
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "cold",
+   "correctMs": 763.206334,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "turbotab",
+   "task": "cold",
+   "correctMs": 574.389417,
+   "answerBytes": 1072
+  },
+  {
+   "tool": "browser-use",
+   "task": "cold",
+   "correctMs": 969.0122499596328,
+   "answerBytes": 1482,
+   "error": null
+  },
+  {
+   "tool": "stagehand",
+   "task": "cold",
+   "correctMs": 1023.565042,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "cold",
+   "correctMs": 2189.056125,
+   "answerBytes": 4137
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "cold",
+   "correctMs": 1480.683541,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "browser-use",
+   "task": "cold",
+   "correctMs": 999.3770830333233,
+   "answerBytes": 1482,
+   "error": null
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "cold",
+   "correctMs": 719.400458,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "cold",
+   "correctMs": 719.768666,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "cold",
+   "correctMs": 1292.8888329770416,
+   "answerBytes": 1583,
+   "error": null
+  },
+  {
+   "tool": "agent-browser",
+   "task": "cold",
+   "correctMs": 953.375875,
+   "answerBytes": 4127
+  },
+  {
+   "tool": "turbotab",
+   "task": "cold",
+   "correctMs": 578.7486670000001,
+   "answerBytes": 1072
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "cold",
+   "correctMs": 935.170459,
+   "answerBytes": 3187
+  },
+  {
+   "tool": "turbotab",
+   "task": "cold",
+   "correctMs": 559.307792,
+   "answerBytes": 1072
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "cold",
+   "correctMs": 1292.1802080236375,
+   "answerBytes": 1583,
+   "error": null
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "cold",
+   "correctMs": 937.547916,
+   "answerBytes": 3187
+  },
+  {
+   "tool": "stagehand",
+   "task": "cold",
+   "correctMs": 977.9998330000001,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "agent-browser",
+   "task": "cold",
+   "correctMs": 909.2335,
+   "answerBytes": 4127
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "cold",
+   "correctMs": 755.511041,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "cold",
+   "correctMs": 749.5955419999999,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "cold",
+   "correctMs": 2181.5575,
+   "answerBytes": 4137
+  },
+  {
+   "tool": "browser-use",
+   "task": "cold",
+   "correctMs": 992.0685419929214,
+   "answerBytes": 1482,
+   "error": null
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "cold",
+   "correctMs": 1488.701084,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "cold",
+   "correctMs": 1214.1832080087624,
+   "answerBytes": 1583,
+   "error": null
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "cold",
+   "correctMs": 771.561917,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "agent-browser",
+   "task": "cold",
+   "correctMs": 927.001209,
+   "answerBytes": 4127
+  },
+  {
+   "tool": "browser-use",
+   "task": "cold",
+   "correctMs": 962.739166978281,
+   "answerBytes": 1482,
+   "error": null
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "cold",
+   "correctMs": 935.699083,
+   "answerBytes": 3187
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "cold",
+   "correctMs": 2233.453791,
+   "answerBytes": 4137
+  },
+  {
+   "tool": "stagehand",
+   "task": "cold",
+   "correctMs": 960.542833,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "cold",
+   "correctMs": 1535.212709,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "cold",
+   "correctMs": 711.587167,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "turbotab",
+   "task": "cold",
+   "correctMs": 589.61375,
+   "answerBytes": 1072
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "cold",
+   "correctMs": 755.0752910000001,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "cold",
+   "correctMs": 942.928167,
+   "answerBytes": 3187
+  },
+  {
+   "tool": "agent-browser",
+   "task": "cold",
+   "correctMs": 830.378917,
+   "answerBytes": 4127
+  },
+  {
+   "tool": "browser-use",
+   "task": "cold",
+   "correctMs": 911.91262495704,
+   "answerBytes": 1482,
+   "error": null
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "cold",
+   "correctMs": 972.5875420263037,
+   "answerBytes": 1583,
+   "error": null
+  },
+  {
+   "tool": "turbotab",
+   "task": "cold",
+   "correctMs": 518.3090000000001,
+   "answerBytes": 1072
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "cold",
+   "correctMs": 1434.054417,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "cold",
+   "correctMs": 609.2135,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "cold",
+   "correctMs": 2057.560834,
+   "answerBytes": 4137
+  },
+  {
+   "tool": "stagehand",
+   "task": "cold",
+   "correctMs": 851.664667,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "turbotab",
+   "task": "cold",
+   "correctMs": 511.713083,
+   "answerBytes": 1072
+  },
+  {
+   "tool": "agent-browser",
+   "task": "cold",
+   "correctMs": 763.511792,
+   "answerBytes": 4127
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "cold",
+   "correctMs": 2082.0613329999996,
+   "answerBytes": 4137
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "cold",
+   "correctMs": 609.855917,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "cold",
+   "correctMs": 1345.867291,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "cold",
+   "correctMs": 997.0947920228355,
+   "answerBytes": 1583,
+   "error": null
+  },
+  {
+   "tool": "stagehand",
+   "task": "cold",
+   "correctMs": 847.429958,
+   "answerBytes": 4934
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "cold",
+   "correctMs": 774.4214579999999,
+   "answerBytes": 3187
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "cold",
+   "correctMs": 596.667459,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "browser-use",
+   "task": "cold",
+   "correctMs": 696.8379160389304,
+   "answerBytes": 1482,
+   "error": null
+  },
+  {
+   "tool": "stagehand",
+   "task": "cold",
+   "correctMs": 856.0414579999999,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "cold",
+   "correctMs": 1006.5401670290157,
+   "answerBytes": 1582,
+   "error": null
+  },
+  {
+   "tool": "browser-use",
+   "task": "cold",
+   "correctMs": 916.7917080339976,
+   "answerBytes": 1482,
+   "error": null
+  },
+  {
+   "tool": "turbotab",
+   "task": "cold",
+   "correctMs": 505.782292,
+   "answerBytes": 1072
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "cold",
+   "correctMs": 1362.607583,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "cold",
+   "correctMs": 779.1867920000001,
+   "answerBytes": 3187
+  },
+  {
+   "tool": "agent-browser",
+   "task": "cold",
+   "correctMs": 780.7575420000001,
+   "answerBytes": 4127
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "cold",
+   "correctMs": 593.3738340000001,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "cold",
+   "correctMs": 2073.01075,
+   "answerBytes": 4137
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "cold",
+   "correctMs": 600.786292,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "cold",
+   "correctMs": 587.552416,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "cold",
+   "correctMs": 980.1990420091897,
+   "answerBytes": 1583,
+   "error": null
+  },
+  {
+   "tool": "agent-browser",
+   "task": "cold",
+   "correctMs": 791.950041,
+   "answerBytes": 4127
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "cold",
+   "correctMs": 2060.918125,
+   "answerBytes": 4137
+  },
+  {
+   "tool": "stagehand",
+   "task": "cold",
+   "correctMs": 844.774292,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "cold",
+   "correctMs": 772.357166,
+   "answerBytes": 3187
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "cold",
+   "correctMs": 617.4919160000001,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "browser-use",
+   "task": "cold",
+   "correctMs": 705.8914169901982,
+   "answerBytes": 1482,
+   "error": null
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "cold",
+   "correctMs": 1345.166083,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "turbotab",
+   "task": "cold",
+   "correctMs": 518.192083,
+   "answerBytes": 1072
+  },
+  {
+   "tool": "stagehand",
+   "task": "cold",
+   "correctMs": 820.766416,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "cold",
+   "correctMs": 612.1531669999999,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "turbotab",
+   "task": "cold",
+   "correctMs": 493.581666,
+   "answerBytes": 1072
+  },
+  {
+   "tool": "browser-use",
+   "task": "cold",
+   "correctMs": 704.128707991913,
+   "answerBytes": 1482,
+   "error": null
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "cold",
+   "correctMs": 1363.053458,
+   "answerBytes": 4932
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "cold",
+   "correctMs": 2070.0832920000003,
+   "answerBytes": 4137
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "cold",
+   "correctMs": 600.568125,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "cold",
+   "correctMs": 777.187542,
+   "answerBytes": 3187
+  },
+  {
+   "tool": "agent-browser",
+   "task": "cold",
+   "correctMs": 776.5572080000001,
+   "answerBytes": 4127
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "cold",
+   "correctMs": 1002.7444169973023,
+   "answerBytes": 1583,
+   "error": null
+  },
+  {
+   "tool": "stagehand",
+   "task": "cold",
+   "correctMs": 841.648833,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "cold",
+   "correctMs": 993.6790830106474,
+   "answerBytes": 1583,
+   "error": null
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "cold",
+   "correctMs": 1394.096125,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "agent-browser",
+   "task": "cold",
+   "correctMs": 786.3703340000001,
+   "answerBytes": 4127
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "cold",
+   "correctMs": 589.3969579999999,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "browser-use",
+   "task": "cold",
+   "correctMs": 909.3949579983018,
+   "answerBytes": 1482,
+   "error": null
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "cold",
+   "correctMs": 790.92575,
+   "answerBytes": 3187
+  },
+  {
+   "tool": "turbotab",
+   "task": "cold",
+   "correctMs": 493.539041,
+   "answerBytes": 1072
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "cold",
+   "correctMs": 2079.217708,
+   "answerBytes": 4137
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "cold",
+   "correctMs": 591.2523329999999,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "cold",
+   "correctMs": 596.3394999999999,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "turbotab",
+   "task": "cold",
+   "correctMs": 528.8172079999999,
+   "answerBytes": 1072
+  },
+  {
+   "tool": "agent-browser",
+   "task": "cold",
+   "correctMs": 778.937041,
+   "answerBytes": 4127
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "cold",
+   "correctMs": 791.9995,
+   "answerBytes": 3187
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "cold",
+   "correctMs": 1340.722833,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "browser-use",
+   "task": "cold",
+   "correctMs": 894.443458004389,
+   "answerBytes": 1482,
+   "error": null
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "cold",
+   "correctMs": 2093.1213749999997,
+   "answerBytes": 4137
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "cold",
+   "correctMs": 983.7400000542402,
+   "answerBytes": 1583,
+   "error": null
+  },
+  {
+   "tool": "stagehand",
+   "task": "cold",
+   "correctMs": 845.2889580000001,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "cold",
+   "correctMs": 598.4276249999999,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "agent-browser",
+   "task": "cold",
+   "correctMs": 779.5794999999999,
+   "answerBytes": 4127
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "cold",
+   "correctMs": 2072.4915,
+   "answerBytes": 4137
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "cold",
+   "correctMs": 606.401583,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "turbotab",
+   "task": "cold",
+   "correctMs": 502.830958,
+   "answerBytes": 1072
+  },
+  {
+   "tool": "browser-use",
+   "task": "cold",
+   "correctMs": 709.1204589814879,
+   "answerBytes": 1482,
+   "error": null
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "cold",
+   "correctMs": 1372.221792,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "cold",
+   "correctMs": 591.9785830000001,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "stagehand",
+   "task": "cold",
+   "correctMs": 873.330875,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "cold",
+   "correctMs": 965.095833002124,
+   "answerBytes": 1583,
+   "error": null
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "cold",
+   "correctMs": 783.101041,
+   "answerBytes": 3187
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "cold",
+   "correctMs": 2080.0135,
+   "answerBytes": 4137
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "cold",
+   "correctMs": 801.438709,
+   "answerBytes": 3187
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "cold",
+   "correctMs": 588.422584,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "turbotab",
+   "task": "cold",
+   "correctMs": 491.508542,
+   "answerBytes": 1072
+  },
+  {
+   "tool": "agent-browser",
+   "task": "cold",
+   "correctMs": 780.214334,
+   "answerBytes": 4127
+  },
+  {
+   "tool": "browser-use",
+   "task": "cold",
+   "correctMs": 704.7987499972805,
+   "answerBytes": 1482,
+   "error": null
+  },
+  {
+   "tool": "stagehand",
+   "task": "cold",
+   "correctMs": 842.4120839999999,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "cold",
+   "correctMs": 612.409875,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "cold",
+   "correctMs": 1336.74725,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "cold",
+   "correctMs": 1013.5227499995381,
+   "answerBytes": 1583,
+   "error": null
+  },
+  {
+   "tool": "browser-use",
+   "task": "cold",
+   "correctMs": 893.9247090020217,
+   "answerBytes": 1482,
+   "error": null
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "cold",
+   "correctMs": 1340.16425,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "turbotab",
+   "task": "cold",
+   "correctMs": 517.1420420000001,
+   "answerBytes": 1072
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "cold",
+   "correctMs": 582.404208,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "agent-browser",
+   "task": "cold",
+   "correctMs": 770.710416,
+   "answerBytes": 4127
+  },
+  {
+   "tool": "stagehand",
+   "task": "cold",
+   "correctMs": 842.530167,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "cold",
+   "correctMs": 2082.832375,
+   "answerBytes": 4137
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "cold",
+   "correctMs": 596.223084,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "cold",
+   "correctMs": 1000.673167000059,
+   "answerBytes": 1583,
+   "error": null
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "cold",
+   "correctMs": 773.170667,
+   "answerBytes": 3187
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "cold",
+   "correctMs": 1341.88475,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "turbotab",
+   "task": "cold",
+   "correctMs": 522.342792,
+   "answerBytes": 1072
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "cold",
+   "correctMs": 773.701334,
+   "answerBytes": 3187
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "cold",
+   "correctMs": 605.756833,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "agent-browser",
+   "task": "cold",
+   "correctMs": 777.442042,
+   "answerBytes": 4127
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "cold",
+   "correctMs": 969.9531249934807,
+   "answerBytes": 1583,
+   "error": null
+  },
+  {
+   "tool": "stagehand",
+   "task": "cold",
+   "correctMs": 816.810959,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "cold",
+   "correctMs": 588.412875,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "browser-use",
+   "task": "cold",
+   "correctMs": 700.969333993271,
+   "answerBytes": 1482,
+   "error": null
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "cold",
+   "correctMs": 2061.713541,
+   "answerBytes": 4137
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "cold",
+   "correctMs": 974.130958027672,
+   "answerBytes": 1583,
+   "error": null
+  },
+  {
+   "tool": "browser-use",
+   "task": "cold",
+   "correctMs": 716.8976250104606,
+   "answerBytes": 1482,
+   "error": null
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "cold",
+   "correctMs": 779.9042919999999,
+   "answerBytes": 3187
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "cold",
+   "correctMs": 2087.807,
+   "answerBytes": 4137
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "cold",
+   "correctMs": 602.366792,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "cold",
+   "correctMs": 590.5466670000001,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "cold",
+   "correctMs": 1335.251542,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "turbotab",
+   "task": "cold",
+   "correctMs": 514.279084,
+   "answerBytes": 1072
+  },
+  {
+   "tool": "stagehand",
+   "task": "cold",
+   "correctMs": 820.336708,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "agent-browser",
+   "task": "cold",
+   "correctMs": 768.318167,
+   "answerBytes": 4127
+  },
+  {
+   "tool": "turbotab",
+   "task": "cold",
+   "correctMs": 515.3176249999999,
+   "answerBytes": 1072
+  },
+  {
+   "tool": "stagehand",
+   "task": "cold",
+   "correctMs": 840.314958,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "browser-use",
+   "task": "cold",
+   "correctMs": 707.6576249673963,
+   "answerBytes": 1482,
+   "error": null
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "cold",
+   "correctMs": 614.317709,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "cold",
+   "correctMs": 1086.1654169857502,
+   "answerBytes": 1583,
+   "error": null
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "cold",
+   "correctMs": 2119.144708,
+   "answerBytes": 4137
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "cold",
+   "correctMs": 871.521584,
+   "answerBytes": 3187
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "cold",
+   "correctMs": 750.021916,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "agent-browser",
+   "task": "cold",
+   "correctMs": 837.615666,
+   "answerBytes": 4127
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "cold",
+   "correctMs": 1411.3352499999999,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "agent-browser",
+   "task": "cold",
+   "correctMs": 840.493458,
+   "answerBytes": 4127
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "cold",
+   "correctMs": 889.5237079999999,
+   "answerBytes": 3187
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "cold",
+   "correctMs": 1361.8965420000002,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "stagehand",
+   "task": "cold",
+   "correctMs": 869.028625,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "turbotab",
+   "task": "cold",
+   "correctMs": 521.644584,
+   "answerBytes": 1072
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "cold",
+   "correctMs": 605.151208,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "cold",
+   "correctMs": 961.7739159730263,
+   "answerBytes": 1583,
+   "error": null
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "cold",
+   "correctMs": 599.8539999999999,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "cold",
+   "correctMs": 2076.378875,
+   "answerBytes": 4137
+  },
+  {
+   "tool": "browser-use",
+   "task": "cold",
+   "correctMs": 924.0549999522045,
+   "answerBytes": 1482,
+   "error": null
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "cold",
+   "correctMs": 599.338167,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "agent-browser",
+   "task": "cold",
+   "correctMs": 766.22425,
+   "answerBytes": 4127
+  },
+  {
+   "tool": "browser-use",
+   "task": "cold",
+   "correctMs": 702.1227920195088,
+   "answerBytes": 1482,
+   "error": null
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "cold",
+   "correctMs": 2085.933916,
+   "answerBytes": 4137
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "cold",
+   "correctMs": 615.8031249999999,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "turbotab",
+   "task": "cold",
+   "correctMs": 508.35854200000006,
+   "answerBytes": 1072
+  },
+  {
+   "tool": "stagehand",
+   "task": "cold",
+   "correctMs": 829.613625,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "cold",
+   "correctMs": 968.6796250171028,
+   "answerBytes": 1583,
+   "error": null
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "cold",
+   "correctMs": 1355.992209,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "cold",
+   "correctMs": 791.2082499999999,
+   "answerBytes": 3187
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "cold",
+   "correctMs": 2061.786708,
+   "answerBytes": 4137
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "cold",
+   "correctMs": 780.9373340000001,
+   "answerBytes": 3187
+  },
+  {
+   "tool": "stagehand",
+   "task": "cold",
+   "correctMs": 835.8881670000001,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "turbotab",
+   "task": "cold",
+   "correctMs": 640.0492919999999,
+   "answerBytes": 1072
+  },
+  {
+   "tool": "browser-use",
+   "task": "cold",
+   "correctMs": 1106.731292034965,
+   "answerBytes": 1482,
+   "error": null
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "cold",
+   "correctMs": 2385.0559169999997,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "cold",
+   "correctMs": 847.976083,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "cold",
+   "correctMs": 887.778167,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "agent-browser",
+   "task": "cold",
+   "correctMs": 1011.6553750000002,
+   "answerBytes": 4127
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "cold",
+   "correctMs": 1562.055375019554,
+   "answerBytes": 1583,
+   "error": null
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "cold",
+   "correctMs": 1068.51775,
+   "answerBytes": 3187
+  },
+  {
+   "tool": "browser-use",
+   "task": "cold",
+   "correctMs": 995.9554590168409,
+   "answerBytes": 1482,
+   "error": null
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "cold",
+   "correctMs": 977.1858749999999,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "agent-browser",
+   "task": "cold",
+   "correctMs": 1113.2392499999999,
+   "answerBytes": 4127
+  },
+  {
+   "tool": "stagehand",
+   "task": "cold",
+   "correctMs": 1277.703334,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "cold",
+   "correctMs": 2396.6633749999996,
+   "answerBytes": 4137
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "cold",
+   "correctMs": 1364.8872909834608,
+   "answerBytes": 1583,
+   "error": null
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "cold",
+   "correctMs": 846.107208,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "turbotab",
+   "task": "cold",
+   "correctMs": 634.703125,
+   "answerBytes": 1072
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "cold",
+   "correctMs": 1623.8090000000002,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "playwright-mcp",
+   "task": "cold",
+   "correctMs": 767.399875,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "browser-use-classic",
+   "task": "cold",
+   "correctMs": 1428.4171250183135,
+   "answerBytes": 1583,
+   "error": null
+  },
+  {
+   "tool": "chrome-devtools-mcp",
+   "task": "cold",
+   "correctMs": 996.401166,
+   "answerBytes": 3187
+  },
+  {
+   "tool": "playwright-mcp-fast",
+   "task": "cold",
+   "correctMs": 770.3155840000001,
+   "answerBytes": 4736
+  },
+  {
+   "tool": "agent-browser",
+   "task": "cold",
+   "correctMs": 1011.8298340000001,
+   "answerBytes": 4127
+  },
+  {
+   "tool": "browser-use",
+   "task": "cold",
+   "correctMs": 1081.020375015214,
+   "answerBytes": 1482,
+   "error": null
+  },
+  {
+   "tool": "stagehand",
+   "task": "cold",
+   "correctMs": 1134.7259999999999,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "stagehand-idle",
+   "task": "cold",
+   "correctMs": 1804.455375,
+   "answerBytes": 4935
+  },
+  {
+   "tool": "agent-browser-idle",
+   "task": "cold",
+   "correctMs": 2289.5204590000003,
+   "answerBytes": 4137
+  },
+  {
+   "tool": "turbotab",
+   "task": "cold",
+   "correctMs": 702.2618749999999,
+   "answerBytes": 1072
+  }
+ ]
+}

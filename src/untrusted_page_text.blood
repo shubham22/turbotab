@@ -1,0 +1,76 @@
+/// Page text is written by strangers. This file removes characters a person could not see and
+/// fences the rest so a model can tell page content from TurboTab's own words.
+namespace turbotab
+
+/// Removes invisible characters that can carry hidden instructions: zero-width spaces,
+/// bidirectional overrides, tag characters, variation selector supplements and control codes.
+/// Line breaks and tabs stay. Joiners stay because several scripts need them.
+pub fn strip_invisible_characters(text: str) -> str {
+    let out = std.text.with_capacity(text.len())
+    let kept: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        let width: u64 = if b < 0x80 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+        let invisible = if b < 0x80 {
+            b < 0x20 && b != '\n' && b != '\t' || b == 0x7F
+        } else if at + width > text.len() {
+            true
+        } else {
+            is_invisible_scalar(utf8_scalar_at(text, at, width))
+        }
+        if invisible {
+            out.push(text[kept..at])
+            kept = at + width
+        }
+        at += width
+    }
+    if kept == 0 {
+        return text.clone()
+    }
+    if kept < text.len() {
+        out.push(text[kept..])
+    }
+    out
+}
+
+/// Wraps page text in markers that carry a random word the page cannot guess.
+pub fn fence_untrusted_page_text(text: str, fence_word: str) -> str {
+    "<page $fence_word>\n${text.trim_end()}\n</page $fence_word>"
+}
+
+priv fn utf8_scalar_at(text: str, at: u64, width: u64) -> u32 {
+    let lead = text.byte(at).to_u32()
+    if width == 2 {
+        return (lead & 0x1F) << 6 | (text.byte(at + 1).to_u32() & 0x3F)
+    }
+    if width == 3 {
+        return (lead & 0x0F) << 12 | (text.byte(at + 1).to_u32() & 0x3F) << 6 | (text.byte(at + 2).to_u32() & 0x3F)
+    }
+    (lead & 0x07) << 18 | (text.byte(at + 1).to_u32() & 0x3F) << 12 | (text.byte(at + 2).to_u32() & 0x3F) << 6 | (text.byte(at + 3).to_u32() & 0x3F)
+}
+
+priv fn is_invisible_scalar(c: u32) -> bool {
+    c >= 0x80 && c <= 0x9F
+        || c == 0xAD
+        || c == 0x034F
+        || c == 0x061C
+        || c == 0x180E
+        || c == 0x200B
+        || c == 0x200E
+        || c == 0x200F
+        || c >= 0x2028 && c <= 0x202E
+        || c >= 0x2060 && c <= 0x206F
+        || c == 0x3164
+        || c == 0xFEFF
+        || c >= 0xFFF9 && c <= 0xFFFB
+        || c >= 0xE0000 && c <= 0xE0FFF
+}
+
+test "hidden characters are removed and visible text stays" {
+    assert strip_invisible_characters("plain text\nnext") == "plain text\nnext"
+    assert strip_invisible_characters("pay\u{200B}\u{202E}pal") == "paypal"
+    assert strip_invisible_characters("ok\u{E0049}\u{E0067}\u{E006E}!") == "ok!"
+    assert strip_invisible_characters("café ☕ 日本語 👩‍💻") == "café ☕ 日本語 👩‍💻"
+    assert strip_invisible_characters("a\u{1B}[31mred") == "a[31mred"
+}

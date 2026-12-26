@@ -1,0 +1,60 @@
+/// Entry point of the `turbotab` program.
+namespace turbotab
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Poll, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let command = parse_turbotab_command(std.os.args()) catch {
+        BrowserError { message, .. } => {
+            std.sys.Stdio.eprintln("turbotab: $message")
+            return 2
+        }
+    }
+    try {
+        match command.action {
+            "mcp" => serve_mcp_requests(command)?,
+            "look" | "read" | "run" | "doctor" => return run_single_command(command)?,
+            "login" => run_sign_in_window(command)?,
+            "version" => std.sys.Stdio.write_out("turbotab $TURBOTAB_VERSION\n")?,
+            "" | "help" => std.sys.Stdio.write_out(TURBOTAB_USAGE)?,
+            _ => {
+                std.sys.Stdio.eprintln("turbotab: unknown command ${command.action}\n\n$TURBOTAB_USAGE")
+                return 2
+            },
+        }
+        0
+    } catch {
+        BrowserError { message, .. } => {
+            std.sys.Stdio.eprintln("turbotab: $message")
+            1
+        },
+        std.sys.IoError { .. } => 1,
+    }
+}
+
+/// Runs one command with its own Chrome and prints the answer. Returns the exit code, which is 1 when a step failed or
+/// the page tried to download a file.
+priv fn run_single_command(command: TurboTabCommand) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { BrowserError, std.sys.IoError } {
+    let started_at = std.sys.Clock.now()
+    let b = command.start_browser()?
+    defer b.close()
+    if command.action == "doctor" {
+        let call = b.queue_page_command(CdpSessionId { raw: "" }, "Browser.getVersion", "")
+        let body = b.await_reply(call)?
+        let product = std.json.Cursor.new(body).str_or("product", "Chrome") ?? "Chrome"
+        let _ = b.read_page_now(false)?
+        std.sys.Stdio.write_out("$product is ready after ${(std.sys.Clock.now() - started_at) / 1_000_000} ms\n")?
+        return 0
+    }
+    let script = if command.action == "run" { std.sys.Stdio.read_all_bytes(MAX_REQUEST_BYTES)?.into_str_lossy() } else { "" }
+    let answer = b.tool_open_page(command.url, "")?
+    let has_blocked_download = answer.has_failed
+    // An address that leads to a file opens no page. A page that also tries to download a file can still be read and used.
+    let is_only_a_file = has_blocked_download && b.tabs[b.active_tab_index()?].url == "about:blank"
+    if !is_only_a_file && command.action != "look" {
+        if has_blocked_download {
+            std.sys.Stdio.eprintln("turbotab: The page tried to download a file. TurboTab blocks downloads")
+        }
+        if command.action == "read" { answer.text = b.tool_read_article(0)? } else { answer = b.tool_run_steps(script, "")? }
+    }
+    std.sys.Stdio.write_out("${answer.text}\n")?
+    if answer.has_failed || has_blocked_download { 1 } else { 0 }
+}

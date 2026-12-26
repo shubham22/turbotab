@@ -1,0 +1,47 @@
+/// The script that runs in every document before the page's own scripts. It counts short timers and removes WebRTC.
+namespace turbotab
+
+/// Main-world script that counts the timers and animation frames an action schedules, so settling
+/// can wait for a debounce instead of sleeping. It runs before the page's own scripts and keeps its
+/// own copies of everything it calls, so a page that rewrites built-ins learns nothing from it.
+/// It also removes WebRTC, which can reach a private address over TCP past Chrome's own checks.
+/// `__TURBOTAB_CHANNEL__` is replaced by a random name.
+pub const PAGE_PRELUDE_SCRIPT: str = r##"(() => {
+  const channel = '__TURBOTAB_CHANNEL__', MAX_DELAY = 600, MAX_DEPTH = 4;
+  delete window.RTCPeerConnection; delete window.webkitRTCPeerConnection;
+  const doc = document, Evt = CustomEvent, { apply, getOwnPropertyDescriptor } = Reflect;
+  const send = EventTarget.prototype.dispatchEvent, detailOf = getOwnPropertyDescriptor(Evt.prototype, 'detail').get, halt = Event.prototype.stopImmediatePropagation;
+  const has = WeakSet.prototype.has, add = WeakSet.prototype.add, clock = performance, now = Performance.prototype.now;
+  let armed = false, depth = 0, frameLoop = false, live = { __proto__: null }, count = 0, frameA = 0, frameB = 0, frameC = 0;
+  const before = new WeakSet();
+  const report = () => apply(send, doc, [new Evt(channel + 'n', { __proto__: null, detail: count })]);
+  const drop = id => { if (live[id]) { delete live[id]; count--; report(); } };
+  const track = (real, self, args, prefix) => {
+    const fn = args[0], level = depth + 1;
+    if (typeof fn !== 'function') return apply(real, self, args);
+    if (!armed) { apply(add, before, [fn]); return apply(real, self, args); }
+    if (apply(has, before, [fn]) || level > MAX_DEPTH) return apply(real, self, args);
+    let id;
+    args[0] = function () {
+      const outer = depth; depth = level;
+      try { return apply(fn, this, arguments); } finally { depth = outer; drop(prefix + id); }
+    };
+    id = apply(real, self, args);
+    live[prefix + id] = true; count++; report();
+    return id;
+  };
+  const wrap = (name, handler) => { window[name] = new Proxy(window[name], { __proto__: null, apply: handler }); };
+  wrap('setTimeout', (real, self, args) =>
+    (+args[1] || 0) > MAX_DELAY ? apply(real, self, args) : track(real, self, args, 't'));
+  wrap('clearTimeout', (real, self, args) => { drop('t' + args[0]); return apply(real, self, args); });
+  wrap('requestAnimationFrame', (real, self, args) => {
+    if (!armed) { frameA = frameB; frameB = frameC; frameC = apply(now, clock, []); }
+    return frameLoop ? apply(real, self, args) : track(real, self, args, 'f');
+  });
+  wrap('cancelAnimationFrame', (real, self, args) => { drop('f' + args[0]); return apply(real, self, args); });
+  doc.addEventListener(channel + 'a', e => {
+    apply(halt, e, []);
+    armed = apply(detailOf, e, []) === 1; live = { __proto__: null }; count = 0;
+    frameLoop = frameA > 0 && apply(now, clock, []) - frameA < 120;
+  }, true);
+})()"##

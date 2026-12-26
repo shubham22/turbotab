@@ -1,0 +1,192 @@
+/// The step language a model writes: one step per line, for example `click 12` or
+/// `type "Email" ada@example.com`.
+namespace turbotab
+
+/// Most steps accepted in one call.
+const MAX_STEPS_PER_CALL: u64 = 50
+
+/// The control a step acts on, by its number or by its visible name.
+@derive(Eq, Show)
+pub enum StepTarget {
+    Number(u64)
+    Name(str)
+}
+
+/// One thing to do on the page.
+@derive(Eq, Show)
+pub enum PageStep {
+    Click { target: StepTarget }
+    Hover { target: StepTarget }
+    /// Replaces what the field contains. In a text area `\n` starts a new line and `\\` is a backslash.
+    TypeText { target: StepTarget, text: str }
+    /// Types a secret the model only knows by name.
+    TypeSecret { target: StepTarget, name: str }
+    SelectOption { target: StepTarget, option: str }
+    PressKey { key: str }
+    /// Scrolls the page `up`, `down`, to the `top` or to the `bottom`.
+    ScrollPage { place: str }
+    /// Brings a control into view.
+    ScrollToControl { target: StepTarget }
+    WaitForText { text: str }
+    WaitMilliseconds { ms: u64 }
+    /// Opens a web address in this tab.
+    OpenAddress { url: str }
+    /// `back`, `forward` or `reload`.
+    MoveInHistory { way: str }
+    /// How the next confirm or prompt dialogs are answered.
+    AnswerDialogs { accept: bool }
+}
+
+/// Reads one step per line. Blank lines are skipped.
+pub fn parse_page_steps(script: str) -> Vec<PageStep> fails { BrowserError } {
+    let steps: Vec<PageStep> = []
+    for raw in script.split("\n") {
+        let line = raw.trim()
+        if !line.is_empty() {
+            steps.push(parse_page_step(line)?)
+        }
+    }
+    if steps.is_empty() {
+        fail unreadable_step("", "Write one step per line")
+    }
+    if steps.len() > MAX_STEPS_PER_CALL {
+        fail unreadable_step("", "Send at most 50 steps at once")
+    }
+    steps
+}
+
+priv fn parse_page_step(line: str) -> PageStep fails { BrowserError } {
+    let (verb, rest) = split_first_word(line)
+    match verb {
+        "click" => .Click { target: parse_only_target(line, rest)? },
+        "hover" => .Hover { target: parse_only_target(line, rest)? },
+        "type" => {
+            let (target, text) = parse_target(line, rest)?
+            .TypeText { target, text }
+        },
+        "secret" => {
+            let (target, name) = parse_target(line, rest)?
+            .TypeSecret { target, name: required(line, name, "a secret name")? }
+        },
+        "select" => {
+            let (target, option) = parse_target(line, rest)?
+            .SelectOption { target, option: unquoted(required(line, option, "an option")?) }
+        },
+        "press" => .PressKey { key: required(line, rest, "a key")? },
+        "scroll" => match rest {
+            "up" | "down" | "top" | "bottom" => .ScrollPage { place: rest.clone() },
+            "" => .ScrollPage { place: "down" },
+            _ => .ScrollToControl { target: parse_only_target(line, rest)? },
+        },
+        "wait" => match (try rest.parse_u64()).ok() {
+            .Some(ms) => if ms > 30_000 { fail unreadable_step(line, "Wait at most 30000 milliseconds") } else { .WaitMilliseconds { ms } },
+            .None => .WaitForText { text: unquoted(required(line, rest, "a text or a number of milliseconds")?) },
+        },
+        "open" => .OpenAddress { url: required(line, rest, "a web address")? },
+        "back" | "forward" | "reload" => .MoveInHistory { way: verb.clone() },
+        "dialogs" => match rest {
+            "accept" => .AnswerDialogs { accept: true },
+            "dismiss" => .AnswerDialogs { accept: false },
+            _ => fail unreadable_step(line, "Write dialogs accept or dialogs dismiss"),
+        },
+        _ => fail unreadable_step(line, "Known steps are click, type, secret, select, press, scroll, hover, wait, open, back, forward, reload and dialogs"),
+    }
+}
+
+priv fn unreadable_step(line: str, hint: str) -> BrowserError {
+    BrowserError { kind: .StepFailed, message: if line.is_empty() { "No step was run. $hint" } else { "No step was run. Could not read ${short_quote(line)}. $hint" } }
+}
+
+priv fn required(line: str, value: str, what: str) -> str fails { BrowserError } {
+    if value.is_empty() {
+        fail unreadable_step(line, "The step needs $what")
+    }
+    value.clone()
+}
+
+priv fn split_first_word(line: str) -> (str, str) {
+    match (try line.find(" ")).ok() {
+        .Some(gap) => (line[0..gap].clone(), line[gap + 1..].trim()),
+        .None => (line.clone(), ""),
+    }
+}
+
+/// Reads `12 rest` or `"Name" rest`.
+priv fn parse_target(line: str, rest: str) -> (StepTarget, str) fails { BrowserError } {
+    if rest.starts_with("\"") {
+        let close = std.text.find_from(rest, "\"", 1) catch {
+            _ => fail unreadable_step(line, "The control name has no closing quote")
+        }
+        return (.Name(rest[1..close].clone()), rest[close + 1..].trim())
+    }
+    let (word, tail) = split_first_word(rest)
+    let number = word.parse_u64() catch {
+        _ => fail unreadable_step(line, "Name a control by its number, or by its name in double quotes")
+    }
+    (.Number(number), tail)
+}
+
+priv fn parse_only_target(line: str, rest: str) -> StepTarget fails { BrowserError } {
+    let (target, tail) = parse_target(line, rest)?
+    if !tail.is_empty() {
+        fail unreadable_step(line, "Nothing may follow the control. Put a control name in double quotes")
+    }
+    target
+}
+
+/// Turns `\n` into a line break and `\\` into one backslash. Any other backslash stays.
+pub fn unescape_line_breaks(text: str) -> str {
+    let out = std.text.with_capacity(text.len())
+    let kept: u64 = 0
+    let at: u64 = 0
+    while at + 1 < text.len() {
+        let next = text.byte(at + 1)
+        if text.byte(at) == '\\' && (next == 'n' || next == '\\') {
+            out.push(text[kept..at])
+            out.push(if next == 'n' { "\n" } else { "\\" })
+            at += 2
+            kept = at
+        } else {
+            at += 1
+        }
+    }
+    out.push(text[kept..])
+    out
+}
+
+test "line breaks are written with a backslash and paths survive" {
+    assert unescape_line_breaks("one\\ntwo") == "one\ntwo"
+    assert unescape_line_breaks("C:\\\\new\\temp") == "C:\\new\\temp"
+    assert unescape_line_breaks("") == "" && unescape_line_breaks("\\") == "\\"
+}
+
+priv fn unquoted(text: str) -> str {
+    if text.len() >= 2 && text.starts_with("\"") && text.ends_with("\"") {
+        return text[1..text.len() - 1].clone()
+    }
+    text.clone()
+}
+
+test "every step form is read" {
+    let steps = parse_page_steps("click 12\n\n  type 3 ada@example.com \ntype \"Full name\" Ada \"The First\"\nselect 4 New York\npress Control+a\nscroll\nscroll 9\nwait Order placed\nwait 250\nback\ndialogs accept\nsecret 5 SHOP_PASSWORD")?
+    assert steps == [
+        .Click { target: .Number(12) },
+        .TypeText { target: .Number(3), text: "ada@example.com" },
+        .TypeText { target: .Name("Full name"), text: "Ada \"The First\"" },
+        .SelectOption { target: .Number(4), option: "New York" },
+        .PressKey { key: "Control+a" },
+        .ScrollPage { place: "down" },
+        .ScrollToControl { target: .Number(9) },
+        .WaitForText { text: "Order placed" },
+        .WaitMilliseconds { ms: 250 },
+        .MoveInHistory { way: "back" },
+        .AnswerDialogs { accept: true },
+        .TypeSecret { target: .Number(5), name: "SHOP_PASSWORD" },
+    ]
+}
+
+test "a step that cannot be read stops the whole call before anything runs" {
+    for bad in ["", "tap 3", "click", "click Buy now", "click 3 4", "type \"Name", "wait 99999", "select 4", "dialogs maybe"] {
+        assert (try parse_page_steps(bad)) is .Err(_)
+    }
+}

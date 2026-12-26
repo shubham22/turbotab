@@ -1,0 +1,34 @@
+/// The one failure type TurboTab's browser code raises.
+namespace turbotab
+
+/// Why a browser operation failed, so callers can tell a dead browser from a refused step.
+@derive(Copy, Eq, Show)
+pub enum BrowserErrorKind {
+    /// Chrome exited or closed the pipe. Nothing else will work.
+    BrowserGone
+    /// Chrome did not answer before the deadline.
+    TimedOut
+    /// Chrome answered with an error or with something TurboTab cannot read.
+    Protocol
+    /// TurboTab's own policy refused the operation.
+    Refused
+    /// The step cannot run as written, for example because a control is gone.
+    StepFailed
+}
+
+/// A browser failure with a message written for the model that has to react to it.
+@derive(Eq, Show)
+pub struct BrowserError {
+    pub kind: BrowserErrorKind
+    pub message: str
+}
+
+/// Turns a pipe or process failure into a browser error.
+pub fn browser_gone_error(e: std.sys.IoError) -> BrowserError {
+    BrowserError { kind: .BrowserGone, message: "Chrome pipe failed: $e" }
+}
+
+/// Turns unreadable JSON from Chrome into a browser error.
+pub fn unreadable_reply_error() -> BrowserError {
+    BrowserError { kind: .Protocol, message: "Chrome sent a reply TurboTab could not read" }
+}

@@ -1,0 +1,132 @@
+/// Keyboard input as real key events, sent in one write so typing costs one round trip.
+namespace turbotab
+
+/// Longest text typed key by key. Longer text is inserted at once.
+const MAX_KEYED_TEXT_BYTES: u64 = 400
+
+/// Modifier bits as Chrome counts them.
+const ALT_BIT: u64 = 1
+const CONTROL_BIT: u64 = 2
+const META_BIT: u64 = 4
+const SHIFT_BIT: u64 = 8
+
+/// One key as Chrome's input events describe it.
+pub struct KeyPress {
+    pub key: str
+    pub code: str
+    pub virtual_code: u64
+    /// The text the key produces, or empty for keys such as Escape.
+    pub text: str
+    pub modifiers: u64
+}
+
+/// Reads a key such as `Enter`, `a` or `Control+Shift+K`.
+pub fn parse_key_press(name: str) -> KeyPress fails { BrowserError } {
+    let modifiers: u64 = 0
+    let rest: str = name.trim()
+    while (try rest.find("+")).ok() is .Some(plus) && plus > 0 && plus + 1 < rest.len() {
+        let modifier: str = rest[0..plus].clone()
+        modifiers |= match modifier {
+            "Alt" | "Option" => ALT_BIT,
+            "Control" | "Ctrl" => CONTROL_BIT,
+            "Meta" | "Cmd" | "Command" => META_BIT,
+            "Shift" => SHIFT_BIT,
+            _ => fail BrowserError { kind: .StepFailed, message: "Unknown key ${short_quote(name)}" },
+        }
+        rest = rest[plus + 1..].clone()
+    }
+    let named: Option<(str, u64, str)> = match rest {
+        "Enter" | "Return" => .Some(("Enter", 13, "\r")),
+        "Tab" => .Some(("Tab", 9, "")),
+        "Escape" | "Esc" => .Some(("Escape", 27, "")),
+        "Backspace" => .Some(("Backspace", 8, "")),
+        "Delete" => .Some(("Delete", 46, "")),
+        "Space" => .Some((" ", 32, " ")),
+        "ArrowLeft" | "Left" => .Some(("ArrowLeft", 37, "")),
+        "ArrowUp" | "Up" => .Some(("ArrowUp", 38, "")),
+        "ArrowRight" | "Right" => .Some(("ArrowRight", 39, "")),
+        "ArrowDown" | "Down" => .Some(("ArrowDown", 40, "")),
+        "Home" => .Some(("Home", 36, "")),
+        "End" => .Some(("End", 35, "")),
+        "PageUp" => .Some(("PageUp", 33, "")),
+        "PageDown" => .Some(("PageDown", 34, "")),
+        _ => .None,
+    }
+    if named is .Some(n) {
+        let code: str = if n.0 == " " { "Space" } else { n.0.clone() }
+        return KeyPress { key: n.0.clone(), code, virtual_code: n.1, text: if modifiers & (ALT_BIT | CONTROL_BIT | META_BIT) == 0 { n.2.clone() } else { "" }, modifiers }
+    }
+    if rest.len() != 1 {
+        fail BrowserError { kind: .StepFailed, message: "Unknown key ${short_quote(name)}" }
+    }
+    let press = key_press_for_ascii(rest.byte(0))
+    press.modifiers = modifiers
+    if modifiers & (ALT_BIT | CONTROL_BIT | META_BIT) != 0 {
+        press.text = ""
+    }
+    press
+}
+
+/// Presses and releases one key and waits until the page handled it.
+pub fn BrowserSession.press_key(mut b: BrowserSession, tab: u64, press: KeyPress) needs { std.sys.Clock } fails { BrowserError } {
+    let last = b.queue_key_press(tab, press)
+    let _ = b.await_reply(last)?
+}
+
+/// Types text into the focused field and waits until the page handled the last key.
+pub fn BrowserSession.type_text(mut b: BrowserSession, tab: u64, text: str) needs { std.sys.Clock } fails { BrowserError } {
+    if text.is_empty() {
+        return b.press_key(tab, parse_key_press("Backspace")?)?
+    }
+    if text.len() > MAX_KEYED_TEXT_BYTES || !std.bytes.is_ascii(text) {
+        let session = b.tabs[tab].frames[0].session.clone()
+        let call = b.queue_page_command(session, "Input.insertText", "{\"text\":${json_string_literal(text)}}")
+        let _ = b.await_reply(call)?
+        return
+    }
+    let last_byte = text.len() - 1
+    for i in 0..last_byte {
+        let _ = b.queue_key_press(tab, key_press_for_text_byte(text.byte(i))?)
+    }
+    let last = b.queue_key_press(tab, key_press_for_text_byte(text.byte(last_byte))?)
+    let _ = b.await_reply(last)?
+}
+
+priv fn BrowserSession.queue_key_press(mut b: BrowserSession, tab: u64, press: KeyPress) -> SentCdpCall {
+    let session = b.tabs[tab].frames[0].session.clone()
+    let shared = "\"key\":${json_string_literal(press.key)},\"code\":\"${press.code}\",\"windowsVirtualKeyCode\":${press.virtual_code},\"modifiers\":${press.modifiers}"
+    let down = if press.text.is_empty() {
+        "{\"type\":\"rawKeyDown\",$shared}"
+    } else {
+        "{\"type\":\"keyDown\",\"text\":${json_string_literal(press.text)},$shared}"
+    }
+    let _ = b.queue_page_command(session, "Input.dispatchKeyEvent", down)
+    b.queue_page_command(session, "Input.dispatchKeyEvent", "{\"type\":\"keyUp\",$shared}")
+}
+
+priv fn key_press_for_text_byte(c: u8) -> KeyPress fails { BrowserError } {
+    if c == '\n' { parse_key_press("Enter")? } else { key_press_for_ascii(c) }
+}
+
+priv fn key_press_for_ascii(c: u8) -> KeyPress {
+    let text = std.text.from_scalar(c.to_u32())
+    if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' {
+        let upper = std.text.from_scalar((if c >= 'a' { c - 32 } else { c }).to_u32())
+        let vk = (if c >= 'a' { c - 32 } else { c }).to_u64()
+        return KeyPress { key: text.clone(), code: "Key$upper", virtual_code: vk, text, modifiers: if c <= 'Z' { SHIFT_BIT } else { 0 } }
+    }
+    if c >= '0' && c <= '9' {
+        return KeyPress { key: text.clone(), code: "Digit$text", virtual_code: c.to_u64(), text, modifiers: 0 }
+    }
+    KeyPress { key: text.clone(), code: if c == ' ' { "Space" } else { "" }, virtual_code: if c == ' ' { 32 } else { 0 }, text, modifiers: 0 }
+}
+
+test "keys are read with their modifiers" {
+    let enter = parse_key_press("Enter")?
+    assert enter.virtual_code == 13 && enter.text == "\r"
+    let copy = parse_key_press("Control+Shift+c")?
+    assert copy.key == "c" && copy.modifiers == CONTROL_BIT + SHIFT_BIT && copy.text == ""
+    assert parse_key_press("+")?.text == "+"
+    assert (try parse_key_press("Hyper+x")) is .Err(_)
+    assert (try parse_key_press("Entr")) is .Err(_)
+}

@@ -1,0 +1,442 @@
+/// Runs steps against the active page and stops at the first one that fails.
+namespace turbotab
+
+/// Longest wait for a text to appear, in milliseconds.
+const WAIT_FOR_TEXT_LIMIT_MS: u64 = 15_000
+
+/// Longest single wait inside the page, in milliseconds. It must stay below the reply timeout.
+const WAIT_FOR_TEXT_SLICE_MS: u64 = 1_000
+
+/// The same when the page has frames of other sites, which are asked in between, in milliseconds.
+const WAIT_BESIDE_FRAMES_MS: u64 = 250
+
+/// How the page script ends its answer when a name fits nothing.
+const NO_SUCH_CONTROL: str = " matches no control on this page"
+
+/// How the page script ends its report about a name that fits several controls.
+const SEVERAL_CONTROLS: str = " places. Use a number"
+
+/// How long a disabled control may take to become usable after an earlier step, in nanoseconds.
+const DISABLED_CONTROL_WAIT_NS: u64 = 1_500_000_000
+
+/// How long a control named by its text may take to appear after an earlier step, in nanoseconds.
+const NAMED_CONTROL_WAIT_NS: u64 = 3_000_000_000
+
+/// How long a name may match only a control before any visible text with that name will do, in nanoseconds.
+const CONTROL_FIRST_NS: u64 = 500_000_000
+
+/// How long a cross-origin frame may take to feel the pointer, in nanoseconds.
+const FRAME_POINTER_WAIT_NS: u64 = 2_000_000_000
+
+/// How long a page may take to feel a hovering pointer, in nanoseconds.
+const HOVER_POINTER_WAIT_NS: u64 = 500_000_000
+
+/// What happened to a list of steps.
+pub struct StepsOutcome {
+    pub done: u64
+    pub total: u64
+    /// Why the first failing step failed. Empty when every step ran. Holds no page text.
+    pub failure: str
+    /// The name in the failed step when it fits several controls, else empty.
+    pub ambiguous_name: str
+    /// Whether the last step may need a frame before its effect shows.
+    pub patient: bool
+}
+
+/// Runs the steps in order. A failed step ends the run, and the outcome says which one it was.
+pub fn BrowserSession.run_page_steps(mut b: BrowserSession, steps: Vec<PageStep>) -> StepsOutcome needs { std.sys.Clock } fails { BrowserError } {
+    let done: u64 = 0
+    let patient = false
+    b.step_page_words = ""
+    for step in steps {
+        if done > 0 {
+            b.settle_page() catch {
+                BrowserError { kind: .TimedOut, message } => fail BrowserError { kind: .TimedOut, message: "$message. Step $done of ${steps.len()} was the last one that ran" },
+                e => fail e,
+            }
+        }
+        b.action_started_at = std.sys.Clock.now()
+        try { b.run_page_step(step, done > 0)? } catch {
+            BrowserError { kind, message } if kind is .StepFailed | .Refused | .Protocol => {
+                let ambiguous_name = if message.ends_with(SEVERAL_CONTROLS) { control_name_in(step) } else { "" }
+                return StepsOutcome { done, total: steps.len(), failure: message.clone(), ambiguous_name, patient: false }
+            },
+            // The page may have received the step, so a model must not simply send it again.
+            BrowserError { kind: .TimedOut, message } => fail BrowserError { kind: .TimedOut, message: "$message. Step ${done + 1} may already have had its effect, so check before you repeat it" },
+            e => fail e,
+        }
+        patient = !(step is .TypeText { .. } | .TypeSecret { .. } | .SelectOption { .. })
+        done += 1
+    }
+    StepsOutcome { done, total: steps.len(), failure: "", ambiguous_name: "", patient }
+}
+
+/// The name of the control that a step acts on. Empty when the step has none or uses a number.
+priv fn control_name_in(step: PageStep) -> str {
+    match step {
+        .Click { target: .Name(name) } | .Hover { target: .Name(name) } | .TypeText { target: .Name(name), .. } | .TypeSecret { target: .Name(name), .. } | .SelectOption { target: .Name(name), .. } | .ScrollToControl { target: .Name(name) } => name.clone(),
+        _ => "",
+    }
+}
+
+priv fn BrowserSession.run_page_step(mut b: BrowserSession, step: PageStep, may_appear: bool) needs { std.sys.Clock } fails { BrowserError } {
+    let tab = b.active_tab_index()?
+    match step {
+        .Click { target } => {
+            let spot = b.point_at_control(tab, target, may_appear)?
+            b.send_mouse_click(tab, spot)?
+        },
+        .Hover { target } => {
+            let spot = b.point_at_control(tab, target, may_appear)?
+            let _ = b.move_mouse_until_felt(tab, spot.frame, spot, HOVER_POINTER_WAIT_NS)?
+        },
+        .TypeText { target, text } => b.fill_field(tab, target, text, may_appear)?,
+        .TypeSecret { target, name } => b.fill_secret(tab, target, name, may_appear)?,
+        .SelectOption { target, option } => {
+            let _ = b.call_on_control(tab, target, "turbotab.setValue", ",${json_string_literal(option)}", may_appear)?
+        },
+        .PressKey { key } => {
+            let press = parse_key_press(key)?
+            let _ = b.call_page_agent(tab, 0, "turbotab.armKeys()")?
+            let frame = b.tabs[tab].acted_frame()
+            if frame != 0 {
+                let _ = b.call_page_agent(tab, frame, "turbotab.armKeys()")?
+            }
+            b.press_key(tab, press)?
+        },
+        .ScrollPage { place } => {
+            b.tabs[tab].note_acted_frame(0)
+            let reply = b.call_page_agent(tab, 0, "turbotab.scrollPage(\"$place\",null)")?
+            if reply is .Some(json) && (std.json.Cursor.new(json).bool_or("alien", false) ?? false) {
+                reply = b.scroll_frame_in_middle(tab, place)?
+            }
+            b.check_control_reply(reply, "The page")?
+        },
+        .ScrollToControl { target } => {
+            let _ = b.call_on_control(tab, target, "turbotab.scrollTo", "", may_appear)?
+        },
+        .WaitForText { text } => b.wait_for_text(text)?,
+        .WaitMilliseconds { ms } => {
+            let end = std.sys.Clock.now() + ms * 1_000_000
+            let now = std.sys.Clock.now()
+            while now < end {
+                let _ = b.handle_next_message(end - now)?
+                now = std.sys.Clock.now()
+            }
+        },
+        .OpenAddress { url } => b.go_to_address(url)?,
+        .MoveInHistory { way } => b.move_in_history(tab, way)?,
+        .AnswerDialogs { accept } => b.accept_dialogs = accept,
+    }
+}
+
+/// Scrolls the cross-origin frame that fills the middle of a page which cannot scroll itself.
+priv fn BrowserSession.scroll_frame_in_middle(mut b: BrowserSession, tab: u64, place: str) -> Option<str> needs { std.sys.Clock } fails { BrowserError } {
+    let frame: u64 = 1
+    while tab < b.tabs.len() && frame < b.tabs[tab].frames.len() {
+        if b.tabs[tab].frames[frame].parent == 0 {
+            if b.locate_frame_slot(tab, frame)? is .Some(found) && found.in_middle {
+                return b.call_page_agent(tab, frame, "turbotab.scrollPage(\"$place\",null)")?
+            }
+        }
+        frame += 1
+    }
+    .Some("{\"error\":\"cannot scroll further $place\"}")
+}
+
+/// Where to click, in CSS pixels of a window that is `across` wide and `down` high.
+@derive(Copy)
+priv struct ControlSpot {
+    x: f64
+    y: f64
+    across: f64
+    down: f64
+    /// The frame whose document holds the control.
+    frame: u64
+}
+
+/// Finds where to click a control in the main frame's window and scrolls it into view.
+priv fn BrowserSession.point_at_control(mut b: BrowserSession, tab: u64, target: StepTarget, may_appear: bool) -> ControlSpot needs { std.sys.Clock } fails { BrowserError } {
+    let (json, frame) = b.call_on_control(tab, target, "turbotab.locate", "", may_appear)?
+    let framed = std.json.Cursor.new(json).bool_or("framed", false) ?? false
+    let at = frame
+    let place = json
+    while at != 0 {
+        let from = parse_spot(place, frame)?
+        let script = "turbotab.framePoint(this,${from.x},${from.y},${from.across},${from.down})"
+        let .Some(outer) = b.ask_about_frame(tab, at, script)? else {
+            fail BrowserError { kind: .StepFailed, message: "The frame around this control is gone. Look again" }
+        }
+        if tab >= b.tabs.len() || at >= b.tabs[tab].frames.len() {
+            fail BrowserError { kind: .StepFailed, message: "The frame around this control is gone. Look again" }
+        }
+        b.check_control_reply(.Some(outer.clone()), "The frame around this control")?
+        place = outer
+        at = b.tabs[tab].frames[at].parent
+    }
+    let spot = parse_spot(place, frame)?
+    // The document around a frame can cover it or draw it turned. Only the frame itself can tell where the pointer is.
+    if frame != 0 || framed {
+        b.reach_frame_with_pointer(tab, frame, spot)?
+    }
+    spot
+}
+
+priv fn parse_spot(json: str, frame: u64) -> ControlSpot fails { BrowserError } {
+    try {
+        let reply = std.json.Cursor.new(json)
+        ControlSpot { x: reply.field("x")?.as_f64()?, y: reply.field("y")?.as_f64()?, across: reply.field("across")?.as_f64()?, down: reply.field("down")?.as_f64()?, frame }
+    } catch {
+        _ => fail unreadable_reply_error()
+    }
+}
+
+/// Chrome drops input for a cross-origin frame until the frame's first picture is on screen. This
+/// moves the pointer until the frame feels it, so the click that follows is not lost.
+priv fn BrowserSession.reach_frame_with_pointer(mut b: BrowserSession, tab: u64, frame: u64, spot: ControlSpot) needs { std.sys.Clock } fails { BrowserError } {
+    if !b.move_mouse_until_felt(tab, frame, spot, FRAME_POINTER_WAIT_NS)? {
+        fail BrowserError { kind: .StepFailed, message: "The frame around this control does not feel the pointer there. Something may cover it, or it is turned" }
+    }
+}
+
+/// Moves the pointer until the frame's document feels it, for at most `limit_ns`. Returns whether it did.
+priv fn BrowserSession.move_mouse_until_felt(mut b: BrowserSession, tab: u64, frame: u64, spot: ControlSpot, limit_ns: u64) -> bool needs { std.sys.Clock } fails { BrowserError } {
+    let deadline = std.sys.Clock.now() + limit_ns
+    while std.sys.Clock.now() < deadline {
+        b.move_mouse(tab, spot)?
+        if tab >= b.tabs.len() || frame >= b.tabs[tab].frames.len() {
+            return false
+        }
+        if b.call_page_agent(tab, frame, "turbotab.pointerArrived()")? is .Some(json) && (std.json.Cursor.new(json).bool_or("found", false) ?? false) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn BrowserSession.move_mouse(mut b: BrowserSession, tab: u64, spot: ControlSpot) needs { std.sys.Clock } fails { BrowserError } {
+    let session = b.tabs[tab].frames[0].session.clone()
+    let call = b.queue_page_command(session, "Input.dispatchMouseEvent", "{\"type\":\"mouseMoved\",\"x\":${spot.x},\"y\":${spot.y}}")
+    let _ = b.await_reply(call)?
+}
+
+/// Calls a page script on a control and returns its reply and the frame that owns the control.
+/// A control named by text may still be on its way after an earlier step, so it is retried.
+priv fn BrowserSession.call_on_control(mut b: BrowserSession, tab: u64, target: StepTarget, script: str, more: str, may_appear: bool) -> (str, u64) needs { std.sys.Clock } fails { BrowserError } {
+    let started = std.sys.Clock.now()
+    loop {
+        let problem = ""
+        match target {
+            .Number(n) => {
+                let frame = b.tabs[tab].frame_of_control(n)
+                b.tabs[tab].note_acted_frame(frame)
+                let reply = b.call_page_agent(tab, frame, "$script($n$more)")?
+                match (try b.check_control_reply(reply, "Control $n")) {
+                    .Ok(_) => return (reply ?? "", frame),
+                    .Err(e) => problem = e.message.clone(),
+                }
+            },
+            .Name(name) => {
+                // The main document comes first, then the frames. Plain text with that name is the second choice.
+                let quoted = json_string_literal(name)
+                let any_text = script == "turbotab.locate" && (!may_appear || std.sys.Clock.now() > started + CONTROL_FIRST_NS)
+                let passes: Vec<bool> = [false]
+                if any_text {
+                    passes.push(true)
+                }
+                for text_too in passes {
+                    let call = "$script($quoted${if text_too { ",true" } else { more }})"
+                    b.tabs[tab].note_acted_frame(0)
+                    let reply = b.call_page_agent(tab, 0, call)?
+                    match (try b.check_control_reply(reply, short_quote(name))) {
+                        .Ok(_) => return (reply ?? "", 0),
+                        .Err(e) => problem = e.message.clone(),
+                    }
+                    if !problem.ends_with(NO_SUCH_CONTROL) {
+                        break
+                    }
+                    let (places, owner) = b.count_in_child_frames(tab, "turbotab.countMatches($quoted,$text_too)")?
+                    if places > 1 {
+                        problem = "${short_quote(name)} matches $places$SEVERAL_CONTROLS"
+                        break
+                    }
+                    if places == 1 {
+                        b.tabs[tab].note_acted_frame(owner)
+                        let inner = b.call_page_agent(tab, owner, call)?
+                        match (try b.check_control_reply(inner, short_quote(name))) {
+                            .Ok(_) => return (inner ?? "", owner),
+                            .Err(e) => problem = e.message.clone(),
+                        }
+                        break
+                    }
+                }
+            },
+        }
+        let patience = if problem.ends_with(NO_SUCH_CONTROL) { NAMED_CONTROL_WAIT_NS } else if problem.ends_with(" is disabled") { DISABLED_CONTROL_WAIT_NS } else { 0 }
+        if !may_appear || std.sys.Clock.now() > started + patience {
+            fail BrowserError { kind: .StepFailed, message: problem }
+        }
+        let _ = b.handle_next_message(20_000_000)?
+    }
+}
+
+/// Adds up how many controls a page script counts in all cross-origin frames, and names the last frame that has one.
+priv fn BrowserSession.count_in_child_frames(mut b: BrowserSession, tab: u64, script: str) -> (u64, u64) needs { std.sys.Clock } fails { BrowserError } {
+    b.discover_child_frames(tab)?
+    let places: u64 = 0
+    let owner: u64 = 0
+    let frame: u64 = 1
+    while tab < b.tabs.len() && frame < b.tabs[tab].frames.len() {
+        if b.call_page_agent(tab, frame, script)? is .Some(json) {
+            let count = std.json.Cursor.new(json).u64_or("count", 0) ?? 0
+            if count > 0 {
+                places += count
+                owner = frame
+            }
+        }
+        frame += 1
+    }
+    (places, owner)
+}
+
+/// Whether a person can see a cross-origin frame, and every frame around it.
+priv fn BrowserSession.is_frame_shown(mut b: BrowserSession, tab: u64, frame: u64) -> bool needs { std.sys.Clock } fails { BrowserError } {
+    let at = frame
+    while at != 0 {
+        let shown = match b.ask_about_frame(tab, at, "turbotab.frameShown(this)")? {
+            .Some(json) => std.json.Cursor.new(json).bool_or("shown", false) ?? false,
+            .None => false,
+        }
+        if !shown || tab >= b.tabs.len() || at >= b.tabs[tab].frames.len() {
+            return false
+        }
+        at = b.tabs[tab].frames[at].parent
+    }
+    true
+}
+
+/// Fails when the page script reported a problem. Words of the page that explain it are kept apart,
+/// because the message itself is shown as TurboTab's own words.
+priv fn BrowserSession.check_control_reply(mut b: BrowserSession, reply: Option<str>, what: str) fails { BrowserError } {
+    let .Some(json) = reply else {
+        fail BrowserError { kind: .StepFailed, message: "The page was replaced by a new one. Look again" }
+    }
+    let error = std.json.Cursor.new(json).str_or("error", "") ?? ""
+    b.step_page_words = std.json.Cursor.new(json).str_or("words", "") ?? ""
+    if !error.is_empty() {
+        fail BrowserError { kind: .StepFailed, message: "$what $error" }
+    }
+}
+
+/// Move, press and release leave in one write, so a click costs one round trip.
+priv fn BrowserSession.send_mouse_click(mut b: BrowserSession, tab: u64, spot: ControlSpot) needs { std.sys.Clock } fails { BrowserError } {
+    let session = b.tabs[tab].frames[0].session.clone()
+    let at = "\"x\":${spot.x},\"y\":${spot.y}"
+    let _ = b.queue_page_command(session, "Input.dispatchMouseEvent", "{\"type\":\"mouseMoved\",$at}")
+    let _ = b.queue_page_command(session, "Input.dispatchMouseEvent", "{\"type\":\"mousePressed\",\"button\":\"left\",\"buttons\":1,\"clickCount\":1,$at}")
+    let last = b.queue_page_command(session, "Input.dispatchMouseEvent", "{\"type\":\"mouseReleased\",\"button\":\"left\",\"buttons\":0,\"clickCount\":1,$at}")
+    let _ = b.await_reply(last)?
+}
+
+/// Replaces a field's content with key presses, or at once in fields with a picker.
+priv fn BrowserSession.fill_field(mut b: BrowserSession, tab: u64, target: StepTarget, text: str, may_appear: bool) needs { std.sys.Clock } fails { BrowserError } {
+    let (json, frame) = b.call_on_control(tab, target, "turbotab.focusField", "", may_appear)?
+    let mode = std.json.Cursor.new(json).str_or("mode", "") ?? ""
+    if mode == "click" {
+        let spot = b.point_at_control(tab, target, false)?
+        b.send_mouse_click(tab, spot)?
+        json = b.call_on_control(tab, target, "turbotab.focusField", ",true", false)?.0
+        mode = std.json.Cursor.new(json).str_or("mode", "") ?? ""
+        if mode == "click" {
+            fail BrowserError { kind: .StepFailed, message: "The field does not take the keyboard focus" }
+        }
+    }
+    if mode == "value" {
+        let reply = b.call_page_agent(tab, frame, "turbotab.setFocusedValue(${json_string_literal(text)})")?
+        return b.check_control_reply(reply, "The field")?
+    }
+    b.type_text(tab, if mode == "lines" { unescape_line_breaks(text) } else { text.clone() })?
+}
+
+/// Puts a secret into a field whose page may have it. The page script checks the site again in the
+/// same call that sets the value, so nothing the page does in between can redirect the secret.
+priv fn BrowserSession.fill_secret(mut b: BrowserSession, tab: u64, target: StepTarget, name: str, may_appear: bool) needs { std.sys.Clock } fails { BrowserError } {
+    let (json, frame) = b.call_on_control(tab, target, "turbotab.fieldOrigin", "", may_appear)?
+    let origin = std.json.Cursor.new(json).str_or("origin", "") ?? ""
+    b.step_page_words = "the field belongs to ${b.quote_page_text(origin)}"
+    let value = b.vault.reveal_secret_for_host(name, origin)?
+    let field = match target {
+        .Number(n) => "$n",
+        .Name(label) => json_string_literal(label),
+    }
+    let reply = b.call_page_agent(tab, frame, "turbotab.fillSecret($field,${json_string_literal(value)},${json_string_literal(origin)})")?
+    b.check_control_reply(reply, "The field")?
+}
+
+priv fn BrowserSession.wait_for_text(mut b: BrowserSession, text: str) needs { std.sys.Clock } fails { BrowserError } {
+    let deadline = std.sys.Clock.now() + WAIT_FOR_TEXT_LIMIT_MS * 1_000_000
+    let guarded = !b.vault.is_empty()
+    let now = std.sys.Clock.now()
+    while now < deadline {
+        let left_ms = (deadline - now) / 1_000_000
+        // A popup can open or close meanwhile, so the active tab is looked up every time.
+        let tab = b.active_tab_index()?
+        b.discover_child_frames(tab)?
+        if tab >= b.tabs.len() {
+            continue
+        }
+        let longest = if b.tabs[tab].frames.len() > 1 { WAIT_BESIDE_FRAMES_MS } else { WAIT_FOR_TEXT_SLICE_MS }
+        let frame: u64 = 0
+        while tab < b.tabs.len() && frame < b.tabs[tab].frames.len() {
+            // Only the main document is watched. The other frames are asked once in between.
+            let slice_ms = if frame > 0 { 0 } else if left_ms > longest { longest } else { left_ms }
+            let reply = b.call_page_agent(tab, frame, "turbotab.waitText(${json_string_literal(text)},$slice_ms,$guarded)")?
+            if reply is .Some(json) && (std.json.Cursor.new(json).bool_or("found", false) ?? false) && b.is_frame_shown(tab, frame)? {
+                // A match that only exists inside a secret is kept quiet, or a model could guess its way to it.
+                let page_text = std.json.Cursor.new(json).str_or("text", "") ?? ""
+                if !guarded || page_text_contains(b.model_safe_text(page_text), text) {
+                    return
+                }
+            }
+            frame += 1
+        }
+        let _ = b.handle_next_message(20_000_000)?
+        now = std.sys.Clock.now()
+    }
+    fail BrowserError { kind: .StepFailed, message: "The text ${short_quote(text)} did not appear within 15 seconds" }
+}
+
+priv fn BrowserSession.move_in_history(mut b: BrowserSession, tab: u64, way: str) needs { std.sys.Clock } fails { BrowserError } {
+    let session = b.tabs[tab].frames[0].session.clone()
+    if way == "reload" {
+        b.tabs[tab].phase = .Loading
+        let call = b.queue_page_command(session, "Page.reload", "")
+        let _ = b.await_reply(call)?
+        return
+    }
+    let call = b.queue_page_command(session, "Page.getNavigationHistory", "")
+    let body = b.await_reply(call)?
+    let entry = try {
+        let history = std.json.Cursor.new(body)
+        let now = history.field("currentIndex")?.as_i64()?
+        let index = if way == "back" { now - 1 } else { now + 1 }
+        let found: Option<u64> = .None
+        let position: i64 = 0
+        let entries = history.field("entries")?
+        while entries.next_elem()? is .Some(e) {
+            if position == index {
+                found = .Some(e.field("id")?.as_u64()?)
+            }
+            position += 1
+        }
+        found
+    } catch {
+        _ => fail unreadable_reply_error()
+    }
+    let .Some(id) = entry else {
+        fail BrowserError { kind: .StepFailed, message: "There is no page to go $way to" }
+    }
+    b.tabs[tab].phase = .Loading
+    let go = b.queue_page_command(session, "Page.navigateToHistoryEntry", "{\"entryId\":$id}")
+    let _ = b.await_reply(go)?
+}

@@ -1,0 +1,10 @@
+/// TurboTab: a browser for AI agents. The caps list has no `.Net`, so the compiler refuses any code
+/// here that opens a socket. Chrome does all networking, and TurboTab talks to it over a private pipe.
+Package {
+    name: "turbotab"
+    version: "0.4.0"
+    toolchain: "0.0.22"
+    entry: "turbotab.main"
+    src: "src"
+    caps: [.Process, .Stdio, .Clock, .Env, .Fs, .Random]
+}

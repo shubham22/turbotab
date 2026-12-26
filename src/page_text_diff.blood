@@ -1,0 +1,146 @@
+/// Shows a model only what changed since the page text it saw last.
+namespace turbotab
+
+/// Beyond this share of changed lines, in percent, the full text is easier to read than a diff.
+const MAX_DIFF_PERCENT: u64 = 60
+
+/// More removed lines than this are only counted.
+const MAX_GONE_LINES: u64 = 6
+
+/// What a step answers when the page looks as before.
+pub const NOTHING_CHANGED: str = "Nothing visible changed."
+
+/// Lines of `after` that `before` did not have, then lines that went away. A control that only
+/// gained or lost the keyboard focus did not change. A control shown with its new state is not
+/// repeated with its old one. `.None` means the full text is easier to read, because much changed
+/// or lines changed their order.
+pub fn page_text_changes(before: str, after: str) -> Option<str> {
+    let old_lines = before.replace(" focused]", "]").split("\n")
+    let new_lines = after.replace(" focused]", "]").split("\n")
+    let .Some((old_kept, new_kept)) = lines_kept_in_order(old_lines, new_lines) else { return .None }
+    let out: Vec<str> = []
+    let shown_controls: Map<str, bool> = Map.new()
+    for i in 0..new_lines.len() {
+        if !new_kept[i] && !new_lines[i].is_empty() {
+            out.push("+ ${new_lines[i]}")
+            shown_controls.insert(first_control_number(new_lines[i]), true)
+        }
+    }
+    if out.len() * 100 > new_lines.len() * MAX_DIFF_PERCENT && new_lines.len() > 8 {
+        return .None
+    }
+    let gone: Vec<str> = []
+    for i in 0..old_lines.len() {
+        if !old_kept[i] && !old_lines[i].is_empty() {
+            let number = first_control_number(old_lines[i])
+            if number.is_empty() || !shown_controls.contains(number) {
+                gone.push("- ${old_lines[i]}")
+            }
+        }
+    }
+    if gone.len() > MAX_GONE_LINES {
+        out.push("- ${gone.len()} lines are gone")
+    } else {
+        for line in gone {
+            out.push(line.clone())
+        }
+    }
+    if out.is_empty() { .Some(NOTHING_CHANGED) } else { .Some(std.text.join(out, "\n")) }
+}
+
+/// Marks the lines that both texts share. `.None` means they come in another order, as after
+/// sorting a table or when two rows swapped their values. Of a line that one text has more often,
+/// either the first or the last ones are shared, whichever keeps the order.
+priv fn lines_kept_in_order(old_lines: Vec<str>, new_lines: Vec<str>) -> Option<(Vec<bool>, Vec<bool>)> {
+    let old_counts = count_lines(old_lines)
+    let shared: Map<str, u64> = Map.new()
+    for line in new_lines {
+        let n = shared.lookup(line) ?? 0
+        if n < (old_counts.lookup(line) ?? 0) {
+            shared.insert(line.clone(), n + 1)
+        }
+    }
+    for old_from_end in [false, true] {
+        let old_kept = mark_shared_lines(old_lines, shared, old_from_end)
+        for new_from_end in [false, true] {
+            let new_kept = mark_shared_lines(new_lines, shared, new_from_end)
+            if same_marked_lines(old_lines, old_kept, new_lines, new_kept) {
+                return .Some((old_kept, new_kept))
+            }
+        }
+    }
+    .None
+}
+
+priv fn count_lines(lines: Vec<str>) -> Map<str, u64> {
+    let counts: Map<str, u64> = Map.new()
+    for line in lines {
+        counts.insert(line.clone(), (counts.lookup(line) ?? 0) + 1)
+    }
+    counts
+}
+
+/// Marks as many copies of each line as `shared` says, counted from the start or from the end.
+priv fn mark_shared_lines(lines: Vec<str>, shared: Map<str, u64>, from_end: bool) -> Vec<bool> {
+    let left = shared.clone()
+    let marks: Vec<bool> = []
+    for _ in lines {
+        marks.push(false)
+    }
+    for step in 0..lines.len() {
+        let i = if from_end { lines.len() - 1 - step } else { step }
+        let n = left.lookup(lines[i]) ?? 0
+        if n > 0 {
+            left.insert(lines[i].clone(), n - 1)
+            marks[i] = true
+        }
+    }
+    marks
+}
+
+priv fn same_marked_lines(a: Vec<str>, a_marks: Vec<bool>, b: Vec<str>, b_marks: Vec<bool>) -> bool {
+    let j: u64 = 0
+    for i in 0..a.len() {
+        if a_marks[i] {
+            while j < b.len() && !b_marks[j] {
+                j += 1
+            }
+            if j == b.len() || a[i] != b[j] {
+                return false
+            }
+            j += 1
+        }
+    }
+    true
+}
+
+/// The `[12` a control line starts with, or empty.
+priv fn first_control_number(line: str) -> str {
+    if !line.starts_with("[") {
+        return ""
+    }
+    let end = line.find(" ") ?? line.len()
+    line[0..end].clone()
+}
+
+test "a control that changed is shown once and focus is ignored" {
+    assert page_text_changes("[4 button \"Add\"]\n[5 textbox focused]", "[4 button \"Added\"]\n[5 textbox]") == .Some("+ [4 button \"Added\"]")
+}
+
+test "only new and removed lines are shown" {
+    assert page_text_changes("a\nb\nc", "a\nx\nc") == .Some("+ x\n- b")
+    assert page_text_changes("a", "a") == .Some(NOTHING_CHANGED)
+    assert page_text_changes("a\na", "a\na\na") == .Some("+ a")
+}
+
+test "a page that mostly changed is shown in full" {
+    assert page_text_changes("1\n2\n3\n4\n5\n6\n7\n8\n9", "a\nb\nc\nd\ne\nf\ng\nh\n9") is .None
+}
+
+test "a new order is shown in full" {
+    assert page_text_changes("Zed\nMia\nAbe", "Abe\nMia\nZed") is .None
+    assert page_text_changes("Add\na\nAdd\nb", "a\nAdd\nb") == .Some("- Add")
+    assert page_text_changes("Add\na\nAdd\nb", "Add\na\nb") == .Some("- Add")
+    assert page_text_changes("A\nOn\nB\nOff", "A\nOff\nB\nOn") is .None
+    assert page_text_changes("A\nSale", "B\nSale\nA\nSale") == .Some("+ B\n+ Sale")
+}

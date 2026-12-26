@@ -1,0 +1,196 @@
+/// Finds Chrome and starts it with a private profile, its sandbox on, and no debugging port.
+namespace turbotab
+
+/// Where Chrome and Chromium are usually installed, in the order TurboTab tries them.
+const KNOWN_CHROME_PATHS: str = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome|/Applications/Chromium.app/Contents/MacOS/Chromium|/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing|/usr/bin/google-chrome-stable|/usr/bin/google-chrome|/usr/bin/chromium|/usr/bin/chromium-browser|/snap/bin/chromium"
+
+/// Program names of Chrome and Chromium that TurboTab looks for on `PATH` when none of the known paths exists.
+const CHROME_PROGRAM_NAMES: str = "google-chrome-stable|google-chrome|chromium|chromium-browser|chrome-headless-shell"
+
+/// Environment variables Chrome needs. Everything else, including API keys, is withheld from it.
+const CHROME_ENV_NAMES: str = "HOME|PATH|TMPDIR|USER|LANG|LC_ALL|TZ|DISPLAY|WAYLAND_DISPLAY|XDG_RUNTIME_DIR|XAUTHORITY|FONTCONFIG_PATH"
+
+/// Where Chrome's own requests to Google are sent instead. Names under `.invalid` never resolve.
+const NO_SUCH_SERVER: str = "https://off.invalid/"
+
+/// Chrome features that tell Google about the forms of a page, connect to its search page at the start,
+/// or ask it for the time and for settings.
+const GOOGLE_REPORTING_FEATURES: str = "PreconnectToSearch,AutofillServerCommunication,NetworkTimeServiceQuerying,AimServerEligibilityEnabled,SafeBrowsingHashPrefixRealTimeLookups,SafeBrowsingExtensionTelemetryConfiguration"
+
+/// Settings of the new profile. Chrome must not save or look up passwords, and must not ask Google's
+/// name server 8.8.8.8 why a name was not found. That question goes past the resolver rules.
+const QUIET_PROFILE_SETTINGS: str = r#"{"alternate_error_pages":{"enabled":false},"credentials_enable_service":false,"profile":{"password_manager_leak_detection":false}}"#
+
+/// How the operator wants the browser started.
+pub struct ChromeLaunchOptions {
+    /// Path of the browser to run. Empty means find an installed one.
+    pub browser_path: str
+    /// Shows a window instead of running headless.
+    pub show_window: bool
+    /// Folder of the saved login to use. Empty means a new profile that is deleted at the end.
+    pub login_folder: str = ""
+    /// Whether a person signs in now, which may make the folder and set its hosts.
+    pub is_sign_in: bool = false
+    pub reach: NetworkReachPolicy
+}
+
+/// Finds the browser to run from the option, then `TURBOTAB_BROWSER`, then the usual places, then `PATH`.
+pub fn find_chrome_program(options: ChromeLaunchOptions) -> str needs { std.sys.Env, std.sys.Fs } fails { BrowserError } {
+    if !options.browser_path.is_empty() {
+        return checked_browser_path(options.browser_path)?
+    }
+    if std.sys.Env.var("TURBOTAB_BROWSER") is .Some(path) && !path.is_empty() {
+        return checked_browser_path(path)?
+    }
+    for path in KNOWN_CHROME_PATHS.split("|") {
+        if std.sys.Fs.exists(path) ?? false {
+            return path.clone()
+        }
+    }
+    for path in chrome_paths_on_search_path(std.sys.Env.var("PATH") ?? "") {
+        // Like a shell, TurboTab passes over folders and files that cannot be run.
+        if (try std.sys.Fs.stat(path)).ok() is .Some(file) && file.kind is .File && file.mode & 0o111 != 0 {
+            return path.clone()
+        }
+    }
+    fail BrowserError { kind: .BrowserGone, message: "No Chrome found. Install Chrome or pass --browser PATH" }
+}
+
+/// Where Chrome could be in the folders of the search path `PATH`. Folders relative to the current one do not count,
+/// because a project that TurboTab is started in must not decide which program runs.
+priv fn chrome_paths_on_search_path(search_path: str) -> Vec<str> {
+    let paths: Vec<str> = []
+    for folder in search_path.split(":") {
+        if std.path.is_abs(folder) {
+            for name in CHROME_PROGRAM_NAMES.split("|") {
+                paths.push(std.path.join(folder, name))
+            }
+        }
+    }
+    paths
+}
+
+/// Fails when the browser path that the user gave leads to nothing or to a folder, such as a Mac app.
+priv fn checked_browser_path(path: str) -> str needs { std.sys.Fs } fails { BrowserError } {
+    if !(std.sys.Fs.exists(path) ?? false) {
+        fail BrowserError { kind: .BrowserGone, message: "There is no browser at $path" }
+    }
+    if (try std.sys.Fs.list(path)) is .Ok(_) {
+        fail BrowserError { kind: .BrowserGone, message: "The browser path $path is a folder. Give the program in it, on a Mac under Contents/MacOS" }
+    }
+    path.clone()
+}
+
+/// Creates a profile directory for one run. It is deleted on close.
+pub fn create_private_profile_dir() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { BrowserError } {
+    let dir = std.path.join(std.sys.temp_dir(), "turbotab-${random_hex_word(16)?}")
+    create_chrome_profile_dir(dir)?
+    dir
+}
+
+/// Creates a new profile directory with TurboTab's settings. Only this user can read it.
+pub fn create_chrome_profile_dir(dir: str) needs { std.sys.Fs } fails { BrowserError } {
+    std.sys.Fs.create_dir_mode(dir, 0o700) catch {
+        e => fail BrowserError { kind: .BrowserGone, message: "Could not create a profile directory: $e" }
+    }
+    try {
+        std.sys.Fs.create_dir_mode("$dir/Default", 0o700)?
+        std.sys.Fs.write("$dir/Default/Preferences", std.bytes.of_str(QUIET_PROFILE_SETTINGS))?
+    } catch {
+        e => fail BrowserError { kind: .BrowserGone, message: "Could not write the profile settings: $e" }
+    }
+}
+
+/// A random lower-case hexadecimal word of `bytes` random bytes.
+pub fn random_hex_word(bytes: u64) -> str needs { std.sys.Random } fails { BrowserError } {
+    let raw = std.sys.Random.bytes(bytes) catch {
+        _ => fail BrowserError { kind: .BrowserGone, message: "The system gave no random bytes" }
+    }
+    std.text.to_hex(raw)
+}
+
+/// The command line that keeps Chrome quiet, isolated and fast to start.
+pub fn chrome_launch_args(options: ChromeLaunchOptions, reach: NetworkReachPolicy, profile_dir: str) -> Vec<str> {
+    let args: Vec<str> = [
+        "--remote-debugging-pipe",
+        "--user-data-dir=$profile_dir",
+        "--host-resolver-rules=${reach.host_resolver_rules()}",
+        "--no-proxy-server",
+        // WebRTC talks UDP straight to addresses, past the resolver rules. Pages do not get WebRTC, and
+        // this is a second lock. Chrome and the headless shell each know the switch by another name.
+        "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-background-networking",
+        "--disable-component-update",
+        // Chromium still updates single components on demand, so their server is one that does not exist.
+        "--component-updater=url-source=$NO_SUCH_SERVER",
+        "--disable-default-apps",
+        "--disable-extensions",
+        "--disable-sync",
+        "--disable-breakpad",
+        "--disable-domain-reliability",
+        // Chrome's own requests to Google, such as sign-in, push messages and search features, go to a
+        // name that does not exist. Pages that use Google are not affected.
+        "--gaia-url=$NO_SUCH_SERVER",
+        "--google-apis-url=$NO_SUCH_SERVER",
+        "--google-base-url=$NO_SUCH_SERVER",
+        "--gcm-checkin-url=$NO_SUCH_SERVER",
+        "--gcm-registration-url=$NO_SUCH_SERVER",
+        // Test builds of Chrome switch on experiments that stall page loads and dialogs by 500 ms.
+        "--disable-field-trial-config",
+        // Checks the address of every connection a public page opens, from scripts, frames, workers and
+        // WebSockets alike. A private address needs a permission, and TurboTab refuses all of them. This
+        // covers public names that resolve to private addresses, which the resolver rules cannot see.
+        "--enable-features=LocalNetworkAccessChecks,LocalNetworkAccessChecksWebSockets,LocalNetworkAccessChecksWebTransport,LocalNetworkAccessChecksWebRTC,LocalNetworkAccessForWorkers,LocalNetworkAccessForSubframeNavigations",
+        // PaintHolding and DeferRendererTasksAfterInput hold a page back until a frame is drawn.
+        // That suits a person watching, and costs an agent about 7 ms for every key or click.
+        // IsolateSandboxedIframes lets a sandboxed `srcdoc` frame run before TurboTab's prelude script.
+        "--disable-features=Translate,MediaRouter,OptimizationHints,PaintHolding,RenderDocument,DeferRendererTasksAfterInput,IsolateSandboxedIframes,$GOOGLE_REPORTING_FEATURES",
+        "--disable-component-extensions-with-background-pages",
+        "--allow-pre-commit-input",
+        // The cache makes Chrome start a renderer process for every page, even within one site.
+        "--disable-back-forward-cache",
+        "--metrics-recording-only",
+        // Containers often have only 64 MB of shared memory, and Chrome crashes when it is full.
+        "--disable-dev-shm-usage",
+        "--mute-audio",
+        "--no-pings",
+        "--password-store=basic",
+        "--use-mock-keychain",
+        "--window-size=1280,900",
+    ]
+    if !options.show_window {
+        args.push("--headless=new")
+    }
+    args.push("about:blank")
+    args
+}
+
+/// The reduced environment Chrome is started with.
+pub fn chrome_launch_env() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    for name in CHROME_ENV_NAMES.split("|") {
+        if std.sys.Env.var(name) is .Some(value) {
+            env.push("$name=$value")
+        }
+    }
+    env
+}
+
+test "Chrome starts on a pipe, sandboxed, with reach rules" {
+    let options = ChromeLaunchOptions { browser_path: "", show_window: false, reach: NetworkReachPolicy { only_hosts: ["a.com"], private_hosts: [] } }
+    let args = chrome_launch_args(options, options.reach, "/tmp/p")
+    assert args.any({ a => a == "--remote-debugging-pipe" })
+    assert args.any({ a => a == "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE a.com" })
+    assert !args.any({ a => a.starts_with("--remote-debugging-port") || a.starts_with("--no-sandbox") || a.starts_with("--disable-web-security") })
+}
+
+test "Chrome is looked for in the absolute folders of PATH" {
+    let paths = chrome_paths_on_search_path("bin::/opt/a:./b:/usr/games")
+    assert paths.len() == 10
+    assert paths[0] == "/opt/a/google-chrome-stable"
+    assert paths[7] == "/usr/games/chromium"
+    assert chrome_paths_on_search_path("").is_empty()
+}
