@@ -20,6 +20,6 @@ For Claude Code, run this command instead.
 claude mcp add --scope user turbotab -- npx -y turbotab mcp
 ```
 
-npx starts the newest version each time, unless you have installed the package yourself or name a version, as in `turbotab@0.4.0`. It keeps npm running next to TurboTab, which takes about 100 MB of memory and adds about 0.2 s to every start. The [installer on GitHub](https://github.com/shubham22/turbotab#quick-start) avoids both and does not need Node.
+npx starts the newest version each time, unless you have installed the package yourself or name a version, as in `turbotab@0.5.0`. It keeps npm running next to TurboTab, which takes about 100 MB of memory and adds about 0.2 s to every start. The [installer on GitHub](https://github.com/shubham22/turbotab#quick-start) avoids both and does not need Node.
 
 This package holds the same programs as the [releases on GitHub](https://github.com/shubham22/turbotab/releases) and runs no script when npm installs it. The [README on GitHub](https://github.com/shubham22/turbotab#readme) explains the tools, the options and the limits.

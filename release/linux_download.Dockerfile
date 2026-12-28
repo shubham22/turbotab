@@ -10,8 +10,8 @@ stop() { echo "release: $1" >&2; exit 1; }
 version=$(sed -n 's/^ *version: "\(.*\)"$/\1/p' package.blood)
 blood_version=$(sed -n 's/^ *toolchain: "\(.*\)"$/\1/p' package.blood)
 case "$blood_version $TARGETARCH" in
-  "0.0.22 arm64") arch=arm64 sum=2a40114ff137097ea3910351f8859762712af567d5d4387ccf92ed15071da468 ;;
-  "0.0.22 amd64") arch=x86_64 sum=f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b ;;
+  "0.0.25 arm64") arch=arm64 sum=68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249 ;;
+  "0.0.25 amd64") arch=x86_64 sum=0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84 ;;
   *) stop "add the checksum of Blood $blood_version for $TARGETARCH to release/linux_download.Dockerfile" ;;
 esac
 mkdir /blood
@@ -19,8 +19,13 @@ curl -fsSLo /blood.tar.gz "https://github.com/anomalyco/blood/releases/download/
 echo "$sum  /blood.tar.gz" | sha256sum -c -
 tar -xzf /blood.tar.gz -C /blood
 
-BLOOD_CC=clang-16 /blood/blood build --release --db /cache -o turbotab
+# By default Blood builds for processors from about 2013 on. TurboTab is as fast when it is built for all of them.
+# Blood also packs some addresses in a way that only glibc 2.36 and newer can read, and BLOOD_NO_RELR turns that off. The
+# README promises glibc 2.34, so the check below makes sure of it.
+BLOOD_CPU=generic BLOOD_NO_RELR=1 BLOOD_CC=clang-16 /blood/blood build --release --db /cache -o turbotab
 [ "$(./turbotab version)" = "turbotab $version" ] || stop "TurboTab and package.blood name different versions"
+too_new=$(readelf -V turbotab | grep -o 'GLIBC_[A-Z0-9_.]*' | sort -u | grep -vxE 'GLIBC_2\.([0-9]|[12][0-9]|3[0-4])(\.[0-9]+)?' || true)
+[ -z "$too_new" ] || stop "the program does not start with glibc 2.34, because it asks for $too_new"
 
 # Parts of Blood's library are inside the binary, so its license and notices go along.
 name="turbotab-$version-linux-$arch"

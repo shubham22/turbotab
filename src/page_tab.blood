@@ -12,6 +12,8 @@ pub enum DocumentPhase {
 /// A request that can still change what the page shows.
 pub struct RunningRequest {
     id: str
+    /// Chrome's id of the frame that asked for it.
+    frame_id: str
     started_at: u64
     same_site: bool
     is_document: bool
@@ -19,6 +21,8 @@ pub struct RunningRequest {
     is_page: bool
     /// Whether the page loads another page ahead of a click.
     is_prefetch: bool
+    /// Whether the site answered with a page or a file. Only documents have it.
+    has_content: bool = false
 }
 
 /// One document TurboTab can read: the main frame, or a cross-origin frame inside it.
@@ -28,8 +32,17 @@ pub struct PageFrame {
     pub session: CdpSessionId
     /// The isolated JavaScript world TurboTab runs in, once it is known for the current document.
     pub world: Option<u64>
-    /// Index of the frame that contains this one. The main frame contains itself.
+    /// Index of the frame whose page script reads the document around this one. The main frame has itself as its parent.
     pub parent: u64
+    /// Chrome's id of the frame that contains this one. Empty when Chrome did not name it.
+    pub parent_id: str = ""
+    /// Whether `parent` was checked. Until then it is the first frame of the process that contains this one.
+    pub is_parent_checked: bool = false
+}
+
+/// Whether this frame lies directly inside the frame with Chrome's id `holder_id` and the index `holder`.
+pub fn PageFrame.is_inside(f: PageFrame, holder_id: str, holder: u64) -> bool {
+    if f.parent_id.is_empty() { f.parent == holder } else { f.parent_id == holder_id }
 }
 
 /// Which frame gave out the control numbers from `first` to `last`.
@@ -73,6 +86,15 @@ pub struct PageTab {
     pub reached_private_address: bool
     /// True from the moment the page's process died until another page is opened.
     pub crashed: bool
+    /// Chrome's id of the tab whose page opened this one, for example with a link that has a target. Empty when no page did.
+    pub opener_id: str
+    /// What an address that this tab was sent to led to in place of a page, such as `a file`. Empty when that never happened.
+    pub led_to: str
+    /// Whether TurboTab read a PDF in the current document. Chrome's viewer then shows its text as marked.
+    pub has_read_pdf: bool
+    /// When a link came for which Chrome may ask whether to open another program. Nobody sees that question, and no click
+    /// reaches the page behind it. `.None` again once the tab shows an empty page.
+    pub unseen_question_since: Option<u64>
 }
 
 /// A tab that was just attached and shows an empty page.
@@ -97,7 +119,26 @@ pub fn PageTab.new(number: u64, target_id: str, session: CdpSessionId) -> PageTa
         shown_media_type: "",
         reached_private_address: false,
         crashed: false,
+        opener_id: "",
+        led_to: "",
+        has_read_pdf: false,
+        unseen_question_since: .None,
     }
+}
+
+/// Whether a page opened this tab.
+pub fn PageTab.is_opened_by_page(t: PageTab) -> bool {
+    !t.opener_id.is_empty()
+}
+
+/// Whether this tab ever held a document. A tab that was opened for a file never does.
+pub fn PageTab.has_had_document(t: PageTab) -> bool {
+    t.document_began_at > 0
+}
+
+/// Whether Chrome's error page came into this tab after `since` and is ready.
+pub fn PageTab.shows_error_page_since(t: PageTab, since: u64) -> bool {
+    t.url.starts_with("chrome-error:") && t.document_began_at >= since && t.phase is .Ready
 }
 
 /// Whether `session` belongs to this tab or to a frame inside it.
@@ -130,12 +171,37 @@ pub fn PageTab.note_request_started(mut t: PageTab, sent: SentRequest, now: u64)
     let site = site_name(url_host(sent.url))
     // A step in a frame of another site waits for that site as long as for the page's own.
     let same_site = site == site_name(url_host(t.url)) || !t.acted_frame_id.is_empty() && site == site_name(url_host(sent.asked_by))
-    t.requests.push(RunningRequest { id: sent.id.clone(), started_at: now, same_site, is_document: sent.kind == "Document", is_page: sent.kind == "Document" && sent.frame_id == t.frames[0].frame_id, is_prefetch: sent.is_prefetch })
+    t.requests.push(RunningRequest { id: sent.id.clone(), frame_id: sent.frame_id.clone(), started_at: now, same_site, is_document: sent.kind == "Document", is_page: sent.kind == "Document" && sent.frame_id == t.frames[0].frame_id, is_prefetch: sent.is_prefetch })
+}
+
+/// Notes that the site answered the request for a page or a frame. An answer without content ends the request too, but it is no file.
+pub fn PageTab.note_page_answer(mut t: PageTab, id: str, http_status: u64) {
+    for r in mut t.requests {
+        if r.id == id && http_status != 204 && http_status != 205 {
+            r.has_content = true
+        }
+    }
+}
+
+/// The frame that asked for a page with this request, if the site answered it with some content.
+pub fn PageTab.frame_with_page_answer(t: PageTab, id: str) -> Option<str> {
+    for r in t.requests {
+        if r.id == id && r.has_content {
+            return .Some(r.frame_id.clone())
+        }
+    }
+    .None
 }
 
 /// Forgets a request that finished or failed.
 pub fn PageTab.note_request_ended(mut t: PageTab, id: str) {
     t.requests.retain { r => r.id != id }
+}
+
+/// Forgets what a frame asked for when the page removes it. Chrome never says how such a request ends.
+pub fn PageTab.forget_requests_of_frame(mut t: PageTab, frame_id: str) {
+    let gone = frame_id.clone()
+    t.requests.retain { r => r.frame_id != gone }
 }
 
 /// Whether a request matters to the step that began at `since`. A document that the step opened does not need the
@@ -214,7 +280,7 @@ pub fn PageTab.forget_frame(mut t: PageTab, frame_id: str) {
     t.frames.retain { f => f.frame_id != lost_id }
     let orphans: Vec<str> = []
     for i in 1..t.frames.len() {
-        if t.frames[i].parent == gone {
+        if t.frames[i].parent == gone || t.frames[i].parent_id == lost_id {
             orphans.push(t.frames[i].frame_id.clone())
         } else if t.frames[i].parent > gone {
             t.frames[i].parent -= 1
@@ -240,17 +306,21 @@ pub fn PageTab.reset_for_new_document(mut t: PageTab, url: str, now: u64) {
     t.acted_frame_id = ""
     t.requests = []
     t.crashed = false
+    t.has_read_pdf = false
     t.frames.truncate(1)
     t.frames[0].world = .None
     if url == "about:blank" {
         t.reached_private_address = false
+        t.unseen_question_since = .None
     }
 }
 
-/// Goes back to the HTTP status and media type of the document on the screen, because the next one was a file that is not downloaded.
-pub fn PageTab.forget_answer_of_file(mut t: PageTab) {
+/// Notes that an address led to something else than a page, such as `a file`. So the HTTP status and media type are again
+/// those of the document on the screen.
+pub fn PageTab.note_no_page(mut t: PageTab, led_to: str) {
     t.http_status = t.shown_http_status
     t.media_type = t.shown_media_type.clone()
+    t.led_to = led_to.clone()
 }
 
 /// The index of the frame that gave out a control number.
@@ -269,8 +339,23 @@ pub fn PageTab.frame_of_control(t: PageTab, number: u64) -> u64 {
 
 /// The index of the frame the last step acted in, or 0 when that frame is gone.
 pub fn PageTab.acted_frame(t: PageTab) -> u64 {
+    t.index_of_frame(t.acted_frame_id)
+}
+
+/// The index of the frame with Chrome's id `frame_id`, or 0, which is the main frame, when no other one has it.
+pub fn PageTab.index_of_frame(t: PageTab, frame_id: str) -> u64 {
     for i in 1..t.frames.len() {
-        if t.frames[i].frame_id == t.acted_frame_id {
+        if t.frames[i].frame_id == frame_id {
+            return i
+        }
+    }
+    0
+}
+
+/// The index of the first frame that belongs to `session`, which contains all others of that session.
+pub fn PageTab.first_frame_of_session(t: PageTab, session: CdpSessionId) -> u64 {
+    for i in 0..t.frames.len() {
+        if t.frames[i].session.raw == session.raw {
             return i
         }
     }
@@ -326,6 +411,29 @@ test "pages loaded ahead hold back a click but not the page that loads them" {
     assert tab.awaited_requests(1150, 10_149, 9000, 500) == 1 && tab.awaited_requests(1150, 10_150, 9000, 500) == 0
     assert tab.awaited_requests(1100 + SAME_SITE_WAIT_NS, 1101 + SAME_SITE_WAIT_NS, 9000, 500) == 0
     assert tab.unfinished_requests(900) == 0 && tab.running_prefetches() == 1
+}
+
+test "a site can answer a page request with a page, a file or nothing" {
+    let tab = PageTab.new(1, "F1", CdpSessionId { raw: "S" })
+    let answers: Vec<(str, u64, bool)> = [("1", 200, true), ("2", 204, false), ("3", 205, false), ("4", 500, true)]
+    for (id, http_status, has_content) in answers {
+        tab.note_request_started(SentRequest { id: id.clone(), kind: "Document", url: "https://shop.example.com/export", asked_by: "https://shop.example.com/", frame_id: "F1", is_prefetch: false }, 1000)
+        assert tab.frame_with_page_answer(id) is .None
+        tab.note_page_answer(id, http_status)
+        assert (tab.frame_with_page_answer(id) == .Some("F1")) == has_content
+        tab.note_request_ended(id)
+        assert tab.frame_with_page_answer(id) is .None
+    }
+}
+
+test "the requests of a removed frame hold up nothing" {
+    let tab = PageTab.new(1, "F1", CdpSessionId { raw: "S" })
+    tab.url = "https://shop.example.com/"
+    for (id, frame_id) in [("1", "F1"), ("2", "ad"), ("3", "ad")] {
+        tab.note_request_started(SentRequest { id: id.clone(), kind: "Document", url: "https://shop.example.com/x", asked_by: "https://shop.example.com/", frame_id: frame_id.clone(), is_prefetch: false }, 1000)
+    }
+    tab.forget_requests_of_frame("ad")
+    assert tab.awaited_requests(1000, 1100, 9000, 500) == 1 && tab.unfinished_requests(1000) == 1
 }
 
 test "control numbers lead back to the frame that gave them out" {

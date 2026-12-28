@@ -1,0 +1,237 @@
+/// Files of this computer that a page may get. A step names them, and TurboTab puts them into a file field only on the
+/// site that the command line named for their folder.
+namespace turbotab
+
+/// How long a click may take to open a file picker, in nanoseconds.
+const FILE_PICKER_WAIT_NS: u64 = 2_000_000_000
+
+/// Many pages read a file as soon as they get it, to show or to check it, and Chrome does not tell when they are done. So a step
+/// that uploads files waits this long in nanoseconds, and a bit longer for each byte, which adds 3 ms for 1 MB.
+const FILE_READING_WAIT_NS: u64 = 50_000_000
+const FILE_READING_WAIT_PER_BYTE_NS: u64 = 3
+
+/// More bytes than these make the wait no longer. It is then about 1 s.
+const MAX_AWAITED_FILE_BYTES: u64 = 300_000_000
+
+/// Most file names that an error lists.
+const MAX_LISTED_FILES: u64 = 30
+
+/// What the model reads about a picker that belongs to no file field.
+const NEW_PICKER_PROBLEM: str = "The page asks for files with showOpenFilePicker, which TurboTab does not support"
+
+/// What the model reads when the command line names no folder for uploads.
+pub const NO_UPLOAD_FOLDER: str = "TurboTab uploads files only when it is started with --uploads DIR@HOST"
+
+/// A file picker that a page opened. Nobody sees it, because TurboTab intercepts it.
+pub struct OpenedFilePicker {
+    pub session: CdpSessionId
+    /// Chrome's id of the frame that holds the file field.
+    pub frame_id: str
+    /// Chrome's id of the file field, or 0 when a script asked for files without one.
+    pub field_id: u64
+}
+
+/// Uploads files through the file picker that a control opens. The site of the field decides which folders count, and
+/// it is checked on the same field that gets the files.
+pub fn BrowserSession.upload_files(mut b: BrowserSession, tab: u64, target: StepTarget, files: Vec<str>, may_appear: bool) needs { std.sys.Clock, std.sys.Fs } fails { BrowserError } {
+    if b.upload_folders.is_empty() {
+        fail BrowserError { kind: .Refused, message: "No file was uploaded. $NO_UPLOAD_FOLDER" }
+    }
+    b.opened_picker = .None
+    let spot = b.point_at_control(tab, target, "turbotab.locatePicker", may_appear)?
+    b.send_mouse_clicks(tab, spot, 1)?
+    let now = std.sys.Clock.now()
+    let deadline = now + FILE_PICKER_WAIT_NS
+    while b.opened_picker is .None && now < deadline {
+        let _ = b.handle_next_message(deadline - now)?
+        now = std.sys.Clock.now()
+    }
+    let Option.Some(picker) = std.mem.replace(mut b.opened_picker, .None) else {
+        fail BrowserError { kind: .StepFailed, message: "No file was uploaded. The control was clicked and opened no file picker" }
+    }
+    if picker.field_id == 0 {
+        fail BrowserError { kind: .StepFailed, message: "No file was uploaded. $NEW_PICKER_PROBLEM" }
+    }
+    let (field, about) = b.look_at_file_field(picker) catch {
+        BrowserError { kind: .Protocol, .. } => fail BrowserError { kind: .StepFailed, message: "No file was uploaded. The page was replaced by a new one. Look again" },
+        e => fail e,
+    }
+    b.check_control_reply(.Some(about.clone()), "The file field")?
+    let origin = std.json.Cursor.new(about).str_or("origin", "") ?? ""
+    // Only a refusal for the site needs these words, and it ends the function here.
+    b.step_page_words = "the file field belongs to ${b.quote_page_text(origin)}"
+    let allowed = folders_for_site(b.upload_folders, origin)?
+    b.step_page_words = ""
+    let paths = paths_in_folders(allowed, files)?
+    if std.json.Cursor.new(about).bool_or("folder", false) ?? false {
+        fail BrowserError { kind: .StepFailed, message: "No file was uploaded. The field takes a whole folder, which TurboTab does not support" }
+    }
+    if paths.len() > 1 && !(std.json.Cursor.new(about).bool_or("multiple", false) ?? false) {
+        fail BrowserError { kind: .StepFailed, message: "No file was uploaded. The field takes only one file" }
+    }
+    let list = std.text.join(paths.map({ path => json_string_literal(path) }), ",")
+    let call = b.queue_page_command(picker.session, "DOM.setFileInputFiles", "{\"files\":[$list],\"objectId\":${json_string_literal(field)}}")
+    let _ = b.await_reply(call) catch {
+        BrowserError { kind: .Protocol, message } => fail BrowserError { kind: .StepFailed, message: "No file was uploaded. Chrome reported $message" },
+        e => fail e,
+    }
+    b.add_notice(if paths.len() == 1 { "TurboTab put 1 file into the field." } else { "TurboTab put ${paths.len()} files into the field." })
+    b.handle_messages_for(file_reading_wait_ns(paths))?
+}
+
+/// How long a page may need to read these files.
+priv fn file_reading_wait_ns(paths: Vec<str>) -> u64 needs { std.sys.Fs } {
+    let bytes: u64 = 0
+    for path in paths {
+        if (try std.sys.Fs.stat(path)).ok() is .Some(found) {
+            bytes += found.len
+        }
+    }
+    FILE_READING_WAIT_NS + FILE_READING_WAIT_PER_BYTE_NS * std.num.min(bytes, MAX_AWAITED_FILE_BYTES)
+}
+
+/// Chrome's handle of the file field behind a picker, and what TurboTab's page script says about that field. The script
+/// runs in the frame of the field, because a sandboxed frame shows itself to no other.
+priv fn BrowserSession.look_at_file_field(mut b: BrowserSession, picker: OpenedFilePicker) -> (str, str) needs { std.sys.Clock } fails { BrowserError } {
+    let world_call = b.queue_page_command(picker.session, "Page.createIsolatedWorld", "{\"frameId\":${json_string_literal(picker.frame_id)},\"worldName\":\"turbotab\"}")
+    try {
+        let world = std.json.Cursor.new(b.await_reply(world_call)?).field("executionContextId")?.as_u64()?
+        let script_call = b.queue_page_command(picker.session, "Runtime.evaluate", "{\"contextId\":$world,\"expression\":\"typeof turbotab\"}")
+        if b.await_reply(script_call)?.contains("undefined") {
+            b.inject_page_script(picker.session, world)?
+        }
+        let field_call = b.queue_page_command(picker.session, "DOM.resolveNode", "{\"backendNodeId\":${picker.field_id},\"executionContextId\":$world}")
+        let field = std.json.Cursor.new(b.await_reply(field_call)?).field("object")?.field("objectId")?.as_str()?
+        let about_call = b.queue_page_command(picker.session, "Runtime.callFunctionOn", "{\"objectId\":${json_string_literal(field)},\"returnByValue\":true,\"functionDeclaration\":\"function(){return turbotab.fileField(this)}\"}")
+        let about = std.json.Cursor.new(b.await_reply(about_call)?).field("result")?.field("value")?
+        (field, std.bytes.to_str(about.raw()?)?)
+    } catch {
+        BrowserError { kind, message } => fail BrowserError { kind, message },
+        _ => fail unreadable_reply_error(),
+    }
+}
+
+/// The folders whose files a page of `origin` may have. A page of another site learns nothing about them through the model.
+priv fn folders_for_site(folders: Vec<UploadFolder>, origin: str) -> Vec<str> fails { BrowserError } {
+    let host = url_host(origin)
+    let is_safe = origin.starts_with("https://") || is_private_host(host)
+    let allowed: Vec<str> = []
+    for folder in folders {
+        if is_safe && host_pattern_covers(folder.host, host) {
+            allowed.push(folder.path.clone())
+        }
+    }
+    if allowed.is_empty() {
+        fail BrowserError { kind: .Refused, message: "No file was uploaded. ${if is_safe { "No folder of --uploads is meant for the site of this field" } else { "The page is not served over https" }}" }
+    }
+    allowed
+}
+
+/// The absolute paths of `files`, which all have to lie in one of the folders.
+priv fn paths_in_folders(allowed: Vec<str>, files: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { BrowserError } {
+    let paths: Vec<str> = []
+    for file in files {
+        let Option.Some(path) = allowed_file_path(allowed, file) else {
+            fail BrowserError { kind: .Refused, message: "No file was uploaded. There is no file ${short_quote(file)} in ${std.text.join(allowed, " or ")}. ${names_of_files_in(allowed)}" }
+        }
+        paths.push(path)
+    }
+    paths
+}
+
+/// The path of a file that lies directly in one of the folders, given by its name or by a whole path that leads there.
+/// Hidden files, links and everything in other folders count as missing.
+priv fn allowed_file_path(folders: Vec<str>, file: str) -> Option<str> needs { std.sys.Fs } {
+    let name = file.clone()
+    let asked_folder = ""
+    if std.path.is_abs(file) {
+        // The agent may know the folder by another path. On a Mac, `/tmp` is a link to `/private/tmp`.
+        name = std.path.file_name(file) ?? ""
+        asked_folder = (try std.sys.Fs.resolve(std.path.parent(file) ?? "")).ok() ?? ""
+        if asked_folder.is_empty() {
+            return .None
+        }
+    }
+    if name.is_empty() || name.starts_with(".") || name.contains("/") {
+        return .None
+    }
+    for folder in folders {
+        let path = "$folder/$name"
+        if (asked_folder.is_empty() || asked_folder == folder) && (try std.sys.Fs.lstat(path)).ok() is .Some(found) && found.kind is .File {
+            return .Some(path)
+        }
+    }
+    .None
+}
+
+priv fn names_of_files_in(folders: Vec<str>) -> str needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    let more: u64 = 0
+    for folder in folders {
+        for entry in (try std.sys.Fs.list(folder)).ok() ?? [] {
+            if entry.kind is .File && !entry.name.starts_with(".") {
+                if names.len() < MAX_LISTED_FILES { names.push(short_quote(entry.name)) } else { more += 1 }
+            }
+        }
+    }
+    if names.is_empty() {
+        return "It has no files"
+    }
+    "It has ${std.text.join(names, ", ")}${if more > 0 { " and $more more" } else { "" }}"
+}
+
+/// Why a step fails that opened a file picker, or an empty text when it opened none. The page got no file, and the steps
+/// after it would go on as if it had one, for example send a form.
+pub fn BrowserSession.unused_picker_problem(mut b: BrowserSession, step: PageStep) -> str {
+    let Option.Some(picker) = std.mem.replace(mut b.opened_picker, .None) else { return "" }
+    if picker.field_id == 0 {
+        return NEW_PICKER_PROBLEM
+    }
+    let way = if b.upload_folders.is_empty() {
+        NO_UPLOAD_FOLDER
+    } else if step is .Click { target: .Control(control) } {
+        "Use the upload step instead of the click, as in upload ${match control { .Number(n) => "$n", .Name(name) => short_quote(name) }} report.pdf"
+    } else {
+        "Use the upload step on the control that asks for it"
+    }
+    "The page asked for a file and got none. $way"
+}
+
+test "only plain files directly in an upload folder can be named" {
+    provide { std.sys.MemFs } {
+        for path in ["/out/a.pdf", "/out/b c.png", "/out/.env", "/out/sub/a.txt", "/secret.txt"] {
+            std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+            std.sys.Fs.write(path, b"x")?
+        }
+        let folders: Vec<str> = ["/none", "/out"]
+        assert allowed_file_path(folders, "a.pdf") == .Some("/out/a.pdf") && allowed_file_path(folders, "/out/b c.png") == .Some("/out/b c.png")
+        assert allowed_file_path(folders, "/out/sub/../a.pdf") == .Some("/out/a.pdf")
+        for name in ["", ".", "..", "/", ".env", "/out/.env", "../secret.txt", "/secret.txt", "/out/../secret.txt", "sub/a.txt", "/out/sub/a.txt", "sub", "/out/sub", "/out", "missing.pdf"] {
+            assert allowed_file_path(folders, name) is .None
+        }
+    }
+}
+
+test "files go only to the site of their folder, which is checked before the names" {
+    provide { std.sys.MemFs } {
+        for path in ["/shop/invoice.pdf", "/bank/statement.pdf"] {
+            std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+            std.sys.Fs.write(path, b"x")?
+        }
+        let folders: Vec<UploadFolder> = [UploadFolder { path: "/shop", host: "*.shop.example" }, UploadFolder { path: "/bank", host: "localhost" }]
+        let shop = folders_for_site(folders, "https://pay.shop.example")?
+        assert paths_in_folders(shop, ["invoice.pdf"])? == ["/shop/invoice.pdf"] && (try paths_in_folders(shop, ["statement.pdf"])) is .Err(_)
+        assert paths_in_folders(folders_for_site(folders, "http://localhost:8080")?, ["statement.pdf"])? == ["/bank/statement.pdf"]
+        for origin in ["https://shop.example", "https://shop.example.evil.example", "http://pay.shop.example", "null", ""] {
+            assert (try folders_for_site(folders, origin)) is .Err(_)
+        }
+        match (try folders_for_site(folders, "https://evil.example")) {
+            .Err(BrowserError { message, .. }) => assert !message.contains("/shop") && !message.contains("/bank"),
+            .Ok(_) => assert false,
+        }
+        match (try paths_in_folders(shop, ["other.pdf"])) {
+            .Err(BrowserError { message, .. }) => assert message.contains("invoice.pdf") && !message.contains("statement"),
+            .Ok(_) => assert false,
+        }
+    }
+}

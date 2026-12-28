@@ -28,6 +28,21 @@ const MAX_HOSTS_OUT_OF_REACH: u64 = 200
 /// Most messages for the model kept between two answers.
 const MAX_BROWSER_NOTICES: u64 = 20
 
+/// What a link such as `mailto:` leads to in place of a page or a file.
+pub const ANOTHER_PROGRAM: str = "another program"
+
+/// How long Chrome may take to show its error page after an address could not be opened, in nanoseconds.
+const ERROR_PAGE_WAIT_NS: u64 = 5_000_000_000
+
+/// How long TurboTab tries to delete a temporary folder, in nanoseconds.
+const FOLDER_DELETION_TIMEOUT_NS: u64 = 2_000_000_000
+
+/// What the model hears when a page wants to start another program.
+const BLOCKED_PROGRAM_NOTICE: str = "The page tried to open another program, such as a mail or meeting app. TurboTab starts no other programs."
+
+/// What the model hears when Chrome may ask whether to open the other program.
+const UNSEEN_QUESTION_NOTICE: str = "If this page does not receive the pointer any more, open it again."
+
 /// A running Chrome, its tabs, and the rules it runs under. Must be closed.
 pub linear struct BrowserSession {
     priv pipe: CdpPipe
@@ -49,8 +64,15 @@ pub linear struct BrowserSession {
     pub action_started_at: u64
     /// Whether the next confirm or prompt dialogs are answered with OK.
     pub accept_dialogs: bool
-    /// Whether the page tried to download a file since the current steps began.
-    pub has_blocked_download: bool
+    pub downloads: FileDownloads
+    /// Whether a download was refused or failed since the current steps began.
+    pub has_failed_download: bool
+    /// The folders whose files a step may give to a page.
+    pub upload_folders: Vec<UploadFolder>
+    /// The file picker that a page opened last and that no step has used.
+    pub opened_picker: Option<OpenedFilePicker>
+    /// Whether a person signs in by hand. File pickers then open as usual.
+    priv is_sign_in: bool
     /// Longest page text sent in one answer, in bytes.
     pub max_answer_bytes: u64
     /// What happened in the browser that the model should be told: dialogs, new tabs, blocked downloads.
@@ -64,22 +86,35 @@ pub linear struct BrowserSession {
 }
 
 /// Starts Chrome and prepares its first tab. Waits for Chrome only to put back the cookies of a saved login.
-pub fn BrowserSession.start(options: ChromeLaunchOptions, move vault: SecretVault) -> BrowserSession needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { BrowserError } {
+pub fn BrowserSession.start(options: ChromeLaunchOptions, folders: FileFolders, move vault: SecretVault) -> BrowserSession needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { BrowserError } {
     let program = find_chrome_program(options)?
+    let downloads = FileDownloads.open(folders.downloads)?
+    let arrival_folder = downloads.arrival_folder.clone()
+    let started = try { BrowserSession.start_program(program, options, move downloads, folders.uploads, move vault)? }
+    match move started {
+        .Ok(b) => b,
+        .Err(e) => {
+            remove_temporary_folder(arrival_folder)
+            fail e
+        },
+    }
+}
+
+priv fn BrowserSession.start_program(program: str, options: ChromeLaunchOptions, move downloads: FileDownloads, uploads: Vec<UploadFolder>, move vault: SecretVault) -> BrowserSession needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { BrowserError } {
     let channel = random_hex_word(12)?
     if options.login_folder.is_empty() {
         let profile_dir = create_private_profile_dir()?
-        let pipe = CdpPipe.launch(program, profile_dir, chrome_launch_args(options, options.reach, profile_dir), chrome_launch_env())?
-        return BrowserSession.prepare(move pipe, profile_dir, .None, channel, options.reach, move vault)?
+        let pipe = CdpPipe.launch(program, profile_dir, downloads.arrival_folder, chrome_launch_args(options, options.reach, profile_dir), chrome_launch_env())?
+        return BrowserSession.prepare(move pipe, profile_dir, .None, channel, options.reach, options.is_sign_in, move downloads, uploads, move vault)?
     }
     let login = SavedLogin.open(options.login_folder, options.reach.only_hosts, options.is_sign_in)?
     let reach = NetworkReachPolicy { only_hosts: login.hosts_of_this_run.clone(), private_hosts: [] }
     let launched = try {
         let profile_dir = login.chrome_profile_dir()?
-        CdpPipe.launch(program, "", chrome_launch_args(options, reach, profile_dir), chrome_launch_env())?
+        CdpPipe.launch(program, "", downloads.arrival_folder, chrome_launch_args(options, reach, profile_dir), chrome_launch_env())?
     }
     match move launched {
-        .Ok(pipe) => BrowserSession.prepare(move pipe, "", .Some(move login), channel, reach, move vault)?,
+        .Ok(pipe) => BrowserSession.prepare(move pipe, "", .Some(move login), channel, reach, options.is_sign_in, move downloads, uploads, move vault)?,
         .Err(e) => {
             login.close()
             fail e
@@ -88,7 +123,7 @@ pub fn BrowserSession.start(options: ChromeLaunchOptions, move vault: SecretVaul
 }
 
 /// Sets the rules that hold for every page of a Chrome that was just started.
-priv fn BrowserSession.prepare(move pipe: CdpPipe, temporary_dir: str, move login: Option<SavedLogin>, channel: str, reach: NetworkReachPolicy, move vault: SecretVault) -> BrowserSession needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { BrowserError } {
+priv fn BrowserSession.prepare(move pipe: CdpPipe, temporary_dir: str, move login: Option<SavedLogin>, channel: str, reach: NetworkReachPolicy, is_sign_in: bool, move downloads: FileDownloads, uploads: Vec<UploadFolder>, move vault: SecretVault) -> BrowserSession needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { BrowserError } {
     let b = BrowserSession {
         pipe: move pipe,
         temporary_dir: temporary_dir.clone(),
@@ -103,7 +138,11 @@ priv fn BrowserSession.prepare(move pipe: CdpPipe, temporary_dir: str, move logi
         last_control_number: 0,
         action_started_at: 0,
         accept_dialogs: false,
-        has_blocked_download: false,
+        downloads: move downloads,
+        has_failed_download: false,
+        upload_folders: uploads.clone(),
+        opened_picker: .None,
+        is_sign_in,
         max_answer_bytes: MAX_ANSWER_BYTES,
         notices: [],
         page_quotes: [],
@@ -111,7 +150,7 @@ priv fn BrowserSession.prepare(move pipe: CdpPipe, temporary_dir: str, move logi
         hosts_out_of_reach: [],
     }
     let browser = CdpSessionId { raw: "" }
-    let _ = b.pipe.queue_command(browser, "Browser.setDownloadBehavior", r#"{"behavior":"deny","eventsEnabled":true}"#)
+    let _ = b.pipe.queue_command(browser, "Browser.setDownloadBehavior", b.downloads.chrome_behavior())
     // Granting an empty list refuses every permission, such as camera, location and clipboard. It
     // also spares Chrome on macOS a 28 ms look at the device permissions on every page open.
     let _ = b.pipe.queue_command(browser, "Browser.grantPermissions", r#"{"permissions":[]}"#)
@@ -178,14 +217,28 @@ priv fn cookies_of_reply(body: str) -> str fails { BrowserError } {
 pub fn BrowserSession.close(move b: BrowserSession) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     // Chrome may already be gone, and then the cookies of the last save stay.
     let _ = (try b.save_login()).ok()
-    let BrowserSession { pipe, temporary_dir, login, .. } = move b
+    b.move_whole_downloads()
+    b.stop_running_downloads()
+    let BrowserSession { pipe, temporary_dir, login, downloads, .. } = move b
     if move login is .Some(login) {
         pipe.quit_and_close()
         login.close()
     } else {
         pipe.close()
-        // The relay may have deleted the profile already, so a failure here means nothing is left to do.
-        let _ = (try std.sys.Fs.remove_tree(temporary_dir)).ok()
+    }
+    remove_temporary_folder(temporary_dir)
+    remove_temporary_folder(downloads.arrival_folder)
+}
+
+/// Deletes a folder that only this run used. Chrome's processes can still write a file while they end, and then the
+/// deletion fails and is tried again. An empty path stands for no folder.
+priv fn remove_temporary_folder(path: str) needs { std.sys.Fs, std.sys.Clock } {
+    if path.is_empty() {
+        return
+    }
+    let deadline = std.sys.Clock.now() + FOLDER_DELETION_TIMEOUT_NS
+    while (try std.sys.Fs.remove_tree(path)) is .Err(_) && std.sys.Clock.now() < deadline {
+        std.sys.Clock.sleep(std.time.millis(10))
     }
 }
 
@@ -350,7 +403,7 @@ pub fn BrowserSession.call_page_agent(mut b: BrowserSession, tab: u64, frame: u6
                 if !message.contains("turbotab is not defined") {
                     fail BrowserError { kind: .Protocol, message: "TurboTab's page script failed: $message" }
                 }
-                b.inject_page_scripts(tab, frame, world)?
+                b.inject_page_script(b.tabs[tab].frames[frame].session.clone(), world)?
             },
         }
     }
@@ -434,9 +487,9 @@ priv fn BrowserSession.forget_world(mut b: BrowserSession, tab: u64, frame: u64)
     }
 }
 
-/// Covers documents that existed before the scripts were registered.
-priv fn BrowserSession.inject_page_scripts(mut b: BrowserSession, tab: u64, frame: u64, world: u64) needs { std.sys.Clock } fails { BrowserError } {
-    let session = b.tabs[tab].frames[frame].session.clone()
+/// Puts TurboTab's page script into the world of a document that did not get it by itself. The document existed before the
+/// script was registered, or it is in a sandbox that allows no scripts.
+pub fn BrowserSession.inject_page_script(mut b: BrowserSession, session: CdpSessionId, world: u64) needs { std.sys.Clock } fails { BrowserError } {
     let source = json_string_literal(page_agent_source(b.channel))
     let call = b.queue_page_command(session, "Runtime.evaluate", "{\"contextId\":$world,\"expression\":$source}")
     let _ = b.await_reply(call) catch {
@@ -449,12 +502,18 @@ priv fn BrowserSession.inject_page_scripts(mut b: BrowserSession, tab: u64, fram
 /// Sets up a page or a cross-origin frame before any of its own scripts run.
 priv fn BrowserSession.prepare_target(mut b: BrowserSession, session: CdpSessionId) {
     let prelude = json_string_literal(PAGE_PRELUDE_SCRIPT.replace("__TURBOTAB_CHANNEL__", b.channel))
-    let agent = json_string_literal(page_agent_source(b.channel))
     let _ = b.pipe.queue_command(session, "Page.enable", "")
     let _ = b.pipe.queue_command(session, "Network.enable", r#"{"maxTotalBufferSize":0,"maxResourceBufferSize":0,"maxPostDataSize":0}"#)
     let _ = b.pipe.queue_command(session, "DOM.enable", "")
     let _ = b.pipe.queue_command(session, "Page.addScriptToEvaluateOnNewDocument", "{\"source\":$prelude,\"runImmediately\":true}")
-    let _ = b.pipe.queue_command(session, "Page.addScriptToEvaluateOnNewDocument", "{\"source\":$agent,\"worldName\":\"turbotab\",\"runImmediately\":true}")
+    if !b.is_sign_in {
+        // While a person signs in, nothing asks for the page script. It would also stop a site from asking an app on the
+        // computer, which some sign-ins need.
+        let agent = json_string_literal(page_agent_source(b.channel))
+        let _ = b.pipe.queue_command(session, "Page.addScriptToEvaluateOnNewDocument", "{\"source\":$agent,\"worldName\":\"turbotab\",\"runImmediately\":true}")
+        // Without this a file picker opens a window of the system, which waits for a person.
+        let _ = b.pipe.queue_command(session, "Page.setInterceptFileChooserDialog", r#"{"enabled":true}"#)
+    }
     let _ = b.pipe.queue_command(session, "Animation.enable", "")
     let _ = b.pipe.queue_command(session, "Animation.setPlaybackRate", "{\"playbackRate\":$ANIMATION_SPEEDUP}")
     let _ = b.pipe.queue_command(session, "Target.setAutoAttach", r#"{"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true,"filter":[{"type":"iframe"},{"type":"worker"}]}"#)
@@ -505,44 +564,53 @@ priv fn BrowserSession.apply_event(mut b: BrowserSession, name: str, session: Cd
     if name == "Target.detachedFromTarget" {
         return b.detach_target(CdpSessionId { raw: e.str_or("sessionId", "")? })
     }
-    if name == "Browser.downloadWillBegin" {
-        b.has_blocked_download = true
-        let frame_id = e.str_or("frameId", "")?
-        for t in mut b.tabs {
-            if t.frames[0].frame_id == frame_id {
-                t.forget_answer_of_file()
-            }
-        }
-        // Chrome rewrites punctuation in file names, which would hide a secret from redaction.
-        if b.vault.is_empty() {
-            b.add_page_quote("blocked download", e.str_or("suggestedFilename", "")?)
-        }
-        return b.add_notice("The page tried to download a file. TurboTab blocks downloads.")
+    if name == "Browser.downloadWillBegin" || name == "Browser.downloadProgress" {
+        return b.note_download_event(name, e)?
     }
     let .Some(tab) = b.tab_of_session(session) else { return }
     match name {
         "Network.webSocketCreated" => b.note_host_out_of_reach(e.str_or("url", "")?),
         "Network.requestWillBeSent" => {
             let request = e.field("request")?
-            b.note_host_out_of_reach(request.str_or("url", "")?)
+            let url = request.str_or("url", "")?
+            // A site can send a web address on to another program.
+            if e.str_or("type", "")? == "Document" && b.leave_program_link(tab, e.str_or("frameId", "")?, url, is_link_stopped_by_chrome(url)) {
+                return
+            }
+            b.note_host_out_of_reach(url)
             // A worker's own script belongs to no document, and Chrome never says that it finished.
             if e.str_or("loaderId", "")?.is_empty() {
                 return
             }
-            let sent = SentRequest { id: e.str_or("requestId", "")?, kind: e.str_or("type", "")?, url: request.str_or("url", "")?, asked_by: e.str_or("documentURL", "")?, frame_id: e.str_or("frameId", "")?, is_prefetch: has_prefetch_header(request.field("headers")?)? }
+            let sent = SentRequest { id: e.str_or("requestId", "")?, kind: e.str_or("type", "")?, url, asked_by: e.str_or("documentURL", "")?, frame_id: e.str_or("frameId", "")?, is_prefetch: has_prefetch_header(request.field("headers")?)? }
             b.tabs[tab].note_request_started(sent, std.sys.Clock.now())
         },
         "Network.loadingFinished" => b.tabs[tab].note_request_ended(e.str_or("requestId", "")?),
-        "Network.loadingFailed" => b.tabs[tab].note_request_ended(e.str_or("requestId", "")?),
+        "Network.loadingFailed" => {
+            let id = e.str_or("requestId", "")?
+            // Chrome drops the request for a page that turns out to be a file, and only then announces the file.
+            if e.bool_or("canceled", false)? && b.tabs[tab].frame_with_page_answer(id) is .Some(frame_id) {
+                b.downloads.expect_file_in_place_of_page(frame_id, std.sys.Clock.now())
+            }
+            b.tabs[tab].note_request_ended(id)
+        },
         "Network.responseReceived" => {
-            if e.str_or("type", "")? == "Document" && e.str_or("frameId", "")? == b.tabs[tab].frames[0].frame_id {
+            if e.str_or("type", "")? == "Document" {
                 let response = e.field("response")?
-                b.tabs[tab].http_status = response.field("status")?.as_u64()?
-                b.tabs[tab].media_type = response.str_or("mimeType", "")?
+                let status = response.field("status")?.as_u64()?
+                b.tabs[tab].note_page_answer(e.str_or("requestId", "")?, status)
+                if e.str_or("frameId", "")? == b.tabs[tab].frames[0].frame_id {
+                    b.tabs[tab].http_status = status
+                    b.tabs[tab].media_type = response.str_or("mimeType", "")?
+                }
             }
             b.check_response_address(tab, e)?
         },
         "Page.frameStartedNavigating" => {
+            let url = e.str_or("url", "")?
+            if b.leave_program_link(tab, e.str_or("frameId", "")?, url, is_link_stopped_by_chrome(url)) {
+                return
+            }
             let kind = e.str_or("navigationType", "")?
             if e.str_or("frameId", "")? == b.tabs[tab].frames[0].frame_id && kind != "sameDocument" && kind != "historySameDocument" {
                 b.tabs[tab].phase = .Loading
@@ -550,22 +618,7 @@ priv fn BrowserSession.apply_event(mut b: BrowserSession, name: str, session: Cd
                 b.tabs[tab].media_type = ""
             }
         },
-        "Page.frameNavigated" => {
-            let frame = e.field("frame")?
-            let id = frame.str_or("id", "")?
-            if id == b.tabs[tab].frames[0].frame_id {
-                b.tabs[tab].reset_for_new_document(frame.str_or("url", "")?, std.sys.Clock.now())
-                if e.str_or("type", "")? == "BackForwardCacheRestore" {
-                    b.tabs[tab].phase = .Ready
-                }
-            } else {
-                for f in mut b.tabs[tab].frames {
-                    if f.frame_id == id {
-                        f.world = .None
-                    }
-                }
-            }
-        },
+        "Page.frameNavigated" => b.note_new_document(tab, e)?,
         "Page.domContentEventFired" => if session.raw == b.tabs[tab].frames[0].session.raw {
             b.tabs[tab].phase = .Ready
         },
@@ -575,9 +628,12 @@ priv fn BrowserSession.apply_event(mut b: BrowserSession, name: str, session: Cd
         "Page.frameDetached" => {
             let id = e.str_or("frameId", "")?
             if e.str_or("reason", "")? != "swap" && id != b.tabs[tab].frames[0].frame_id {
+                b.tabs[tab].forget_requests_of_frame(id)
+                b.downloads.expect_no_file_of_frame(id)
                 b.tabs[tab].forget_frame(id)
             }
         },
+        "Page.fileChooserOpened" => b.opened_picker = .Some(OpenedFilePicker { session: session.clone(), frame_id: e.str_or("frameId", "")?, field_id: e.u64_or("backendNodeId", 0)? }),
         "Page.javascriptDialogOpening" => b.answer_dialog(session, e.str_or("type", "")?, e.str_or("message", "")?),
         "Inspector.targetCrashed" => if session.raw == b.tabs[tab].frames[0].session.raw {
             b.tabs[tab].phase = .Ready
@@ -587,6 +643,62 @@ priv fn BrowserSession.apply_event(mut b: BrowserSession, name: str, session: Cd
         },
         _ => (),
     }
+}
+
+/// Takes over which document a frame shows now, from Chrome's event or from its frame tree. Both describe it the same way.
+priv fn BrowserSession.note_new_document(mut b: BrowserSession, tab: u64, shown: std.json.Cursor) needs { std.sys.Clock } fails { std.json.Bad } {
+    let frame = shown.field("frame")?
+    let id = frame.str_or("id", "")?
+    // When Chrome's rule stops a link to another program after a redirect, only the page of the error shows where it led.
+    if b.leave_program_link(tab, id, frame.str_or("unreachableUrl", "")?, true) {
+        return
+    }
+    if id == b.tabs[tab].frames[0].frame_id {
+        b.downloads.expect_no_more()
+        b.tabs[tab].reset_for_new_document(frame.str_or("url", "")?, std.sys.Clock.now())
+        if shown.str_or("type", "")? == "BackForwardCacheRestore" {
+            b.tabs[tab].phase = .Ready
+        }
+        return
+    }
+    for f in mut b.tabs[tab].frames {
+        if f.frame_id == id {
+            f.world = .None
+        }
+    }
+}
+
+/// Waits for Chrome's error page after an address could not be opened. It says where a stopped address led, and its events
+/// would disturb the next call. `navigation` is Chrome's reply to the address, and `asked_at` is when it was asked for.
+pub fn BrowserSession.await_error_page(mut b: BrowserSession, navigation: str, asked_at: u64) needs { std.sys.Clock } fails { BrowserError } {
+    let session = b.tabs[b.active_tab_index()?].frames[0].session.clone()
+    let call = b.queue_page_command(session, "Page.getFrameTree", "")
+    let tree = b.await_reply(call)?
+    let tab = b.active_tab_index()?
+    if b.tabs[tab].document_began_at < asked_at {
+        b.note_unannounced_document(tab, navigation, tree) catch {
+            std.json.Bad { .. } => fail unreadable_reply_error(),
+        }
+    }
+    let now = std.sys.Clock.now()
+    let deadline = now + ERROR_PAGE_WAIT_NS
+    while now < deadline && !b.tabs[b.active_tab_index()?].shows_error_page_since(asked_at) {
+        let _ = b.handle_next_message(deadline - now)?
+        now = std.sys.Clock.now()
+    }
+}
+
+/// Takes the document of a navigation from the frame tree if it is already there. Chrome does not announce an error page
+/// that came while the process for it was still starting, as after the first address of a new browser.
+priv fn BrowserSession.note_unannounced_document(mut b: BrowserSession, tab: u64, navigation: str, tree: str) needs { std.sys.Clock } fails { std.json.Bad } {
+    let shown = std.json.Cursor.new(tree).field("frameTree")?
+    if shown.field("frame")?.str_or("loaderId", "")? != std.json.Cursor.new(navigation).str_or("loaderId", "")? {
+        return
+    }
+    // Chrome did tell whether the page still loads.
+    let phase = b.tabs[tab].phase
+    b.note_new_document(tab, shown)?
+    b.tabs[tab].phase = phase
 }
 
 /// Whether a page marks its own request as loading another page ahead. Next.js does this with one of two headers.
@@ -609,22 +721,17 @@ priv fn BrowserSession.attach_target(mut b: BrowserSession, parent: CdpSessionId
     let kind = info.str_or("type", "")?
     if kind == "page" {
         b.last_tab_number += 1
-        let opened_by_page = info.opt_str("openerId")? is .Some(_)
-        b.tabs.push(PageTab.new(b.last_tab_number, id, session))
-        b.active_tab = b.last_tab_number
-        if opened_by_page {
-            b.add_notice("The page opened tab ${b.last_tab_number}, which is now active.")
+        let tab = PageTab.new(b.last_tab_number, id, session)
+        tab.opener_id = info.str_or("openerId", "")?
+        if tab.is_opened_by_page() {
+            b.add_notice(new_tab_notice(tab.number))
         }
+        b.tabs.push(move tab)
+        b.active_tab = b.last_tab_number
     } else if kind == "iframe" {
         if b.tab_of_session(parent) is .Some(tab) {
             b.tabs[tab].forget_frame(id)
-            let owner: u64 = 0
-            for i in 0..b.tabs[tab].frames.len() {
-                if b.tabs[tab].frames[i].session.raw == parent.raw {
-                    owner = i
-                }
-            }
-            b.tabs[tab].frames.push(PageFrame { frame_id: id, session: session.clone(), world: .None, parent: owner })
+            b.tabs[tab].frames.push(PageFrame { frame_id: id, session: session.clone(), world: .None, parent: b.tabs[tab].first_frame_of_session(parent), parent_id: info.str_or("parentFrameId", "")? })
         }
     }
     if kind == "page" || kind == "iframe" {
@@ -635,11 +742,117 @@ priv fn BrowserSession.attach_target(mut b: BrowserSession, parent: CdpSessionId
     }
 }
 
+priv fn new_tab_notice(number: u64) -> str {
+    "The page opened tab $number, which is now active."
+}
+
+/// Tells the model where a link leads that would start another program. When the link is not `is_stopped`, Chrome may ask
+/// whether to open the program. Closes the tab if a page opened it only for this link, and returns whether it did. Does
+/// nothing for other addresses, and nothing while a person signs in, who can answer Chrome.
+pub fn BrowserSession.leave_program_link(mut b: BrowserSession, tab: u64, frame_id: str, address: str, is_stopped: bool) -> bool needs { std.sys.Clock } {
+    if b.is_sign_in || address.is_empty() || ["http:", "https:", "about:", "blob:", "data:", "chrome"].any({ kind => address.starts_with(kind) }) {
+        return false
+    }
+    if !b.notices.contains(BLOCKED_PROGRAM_NOTICE) {
+        b.add_notice(BLOCKED_PROGRAM_NOTICE)
+    }
+    if !b.page_quotes.any({ quote => quote == "blocked link ${b.quote_page_text(address)}" }) {
+        b.add_page_quote("blocked link", address)
+    }
+    if frame_id == b.tabs[tab].frames[0].frame_id {
+        b.tabs[tab].note_no_page(ANOTHER_PROGRAM)
+        if b.tabs[tab].is_opened_by_page() && !b.tabs[tab].has_had_document() {
+            let number = b.tabs[tab].number
+            b.close_unused_tab(number, ANOTHER_PROGRAM)
+            return true
+        }
+    }
+    if !is_stopped {
+        b.tabs[tab].unseen_question_since = .Some(std.sys.Clock.now())
+        if b.tabs[tab].url != "about:blank" && !b.notices.contains(UNSEEN_QUESTION_NOTICE) {
+            b.add_notice(UNSEEN_QUESTION_NOTICE)
+        }
+    }
+    false
+}
+
+/// Closes a tab that a page opened only for `purpose`, such as a file, and goes back to the page. The model hears of it only
+/// if it knows the tab from an earlier answer. Chrome closes such a tab by itself if it never held a document, and its
+/// headless shell closes none. Does nothing for the number 0.
+pub fn BrowserSession.close_unused_tab(mut b: BrowserSession, number: u64, purpose: str) {
+    let target_id = ""
+    for t in b.tabs {
+        if t.number == number {
+            target_id = t.frames[0].frame_id.clone()
+        }
+    }
+    if !target_id.is_empty() && b.tabs.len() > 1 {
+        let _ = b.queue_page_command(CdpSessionId { raw: "" }, "Target.closeTarget", "{\"targetId\":${json_string_literal(target_id)}}")
+        b.forget_tab(number)
+        if b.notices.contains(new_tab_notice(number)) {
+            b.notices.retain { notice => notice != new_tab_notice(number) }
+        } else {
+            b.add_notice("Tab $number closed. It was only there for $purpose.")
+        }
+    }
+}
+
+/// Handles what happened since the last call. A tab that a page opened for a file or for another program can turn out to be
+/// empty only now.
+pub fn BrowserSession.catch_up_with_page(mut b: BrowserSession) needs { std.sys.Clock } fails { BrowserError } {
+    b.drain_events()?
+    let _ = b.leave_unused_tab()?
+}
+
+/// Closes the active tab if a page opened it, sent it to a file or another program and never showed anything there, as many
+/// exports do. Returns whether it did.
+pub fn BrowserSession.leave_unused_tab(mut b: BrowserSession) -> bool needs { std.sys.Clock } fails { BrowserError } {
+    let tab = b.active_tab_index()?
+    let number = b.tabs[tab].number
+    if !b.tabs[tab].is_opened_by_page() || b.tabs[tab].led_to.is_empty() || b.tabs[tab].url != "about:blank" || b.call_page_agent(tab, 0, "turbotab.isBlank()")? != .Some("true") {
+        return false
+    }
+    let purpose = b.tabs[tab].led_to.clone()
+    b.close_unused_tab(number, purpose)
+    true
+}
+
+/// The tab whose page opened the active one during this call and has sent it nowhere yet. `.None` when the active tab is not
+/// such an empty one.
+pub fn BrowserSession.opener_of_empty_tab(b: BrowserSession) -> Option<u64> {
+    for t in b.tabs {
+        if t.number == b.active_tab && t.is_opened_by_page() && t.url == "about:blank" && t.phase is .Ready && t.led_to.is_empty() && b.notices.contains(new_tab_notice(t.number)) {
+            for i in 0..b.tabs.len() {
+                if b.tabs[i].frames[0].frame_id == t.opener_id && !b.tabs[i].crashed && !b.tabs[i].reached_private_address {
+                    return .Some(i)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Removes a closed tab from the list. If it was the active one, the tab whose page opened it is active again.
+pub fn BrowserSession.forget_tab(mut b: BrowserSession, number: u64) {
+    let opener_id = ""
+    for t in b.tabs {
+        if t.number == number && t.number == b.active_tab {
+            opener_id = t.opener_id.clone()
+        }
+    }
+    b.tabs.retain { t => t.number != number }
+    for t in b.tabs {
+        if t.frames[0].frame_id == opener_id {
+            b.active_tab = t.number
+        }
+    }
+}
+
 priv fn BrowserSession.detach_target(mut b: BrowserSession, session: CdpSessionId) {
     let .Some(tab) = b.tab_of_session(session) else { return }
     if b.tabs[tab].frames[0].session.raw == session.raw {
         let number = b.tabs[tab].number
-        b.tabs.retain { t => t.number != number }
+        b.forget_tab(number)
         b.add_notice("Tab $number closed.")
     } else {
         b.forget_frames_of_session(tab, session)
@@ -664,13 +877,17 @@ priv fn BrowserSession.forget_frames_of_session(mut b: BrowserSession, tab: u64,
 priv fn BrowserSession.check_response_address(mut b: BrowserSession, tab: u64, e: std.json.Cursor) fails { std.json.Bad } {
     let response = e.field("response")?
     let address = response.str_or("remoteIPAddress", "")?
-    if address.is_empty() || !is_private_host(address) || b.tabs[tab].reached_private_address {
+    if address.is_empty() || !is_private_host(address) {
         return
     }
     let url = response.str_or("url", "")?
     let host = url_host(url)
     // Chrome's own PDF viewer answers for a PDF file. The file itself is checked under its own address.
     if b.reach.names_host(host) || url.starts_with("chrome-extension://") {
+        return
+    }
+    b.refuse_downloads_from(host)
+    if b.tabs[tab].reached_private_address {
         return
     }
     b.tabs[tab].reached_private_address = true

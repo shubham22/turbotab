@@ -9,7 +9,7 @@
 # The braces make the shell read the whole script before it runs any of it, so a download that breaks off does nothing.
 {
 set -eu
-version=0.4.0
+version=0.5.0
 stop() { echo "TurboTab was not installed, because $1." >&2; exit 1; }
 
 case "$(uname -sm)" in

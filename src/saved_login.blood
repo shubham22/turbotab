@@ -90,6 +90,7 @@ pub fn SavedLogin.chrome_profile_dir(l: SavedLogin) -> str needs { std.sys.Fs } 
     if !(std.sys.Fs.exists(dir) ?? false) {
         create_chrome_profile_dir(dir)?
     }
+    add_missing_program_rule(dir) catch { e => fail login_folder_error(l.folder, "$e") }
     dir
 }
 
@@ -112,7 +113,7 @@ pub fn SavedLogin.close(move l: SavedLogin) needs { std.sys.Fs } {
 /// Makes the folder of a new saved login, readable by this user only. One that already is a saved login stays as it is.
 priv fn prepare_login_folder(folder: str, asked_hosts: Vec<str>) needs { std.sys.Fs } fails { BrowserError } {
     for host in asked_hosts {
-        if !is_login_host_pattern(host) {
+        if !is_one_site_pattern(host) {
             fail saved_login_error("--only $host is too wide for a saved login. Name each host, or write *.example.com for all hosts under a name")
         }
     }
@@ -140,18 +141,6 @@ priv fn check_hosts_are_allowed(allowed_hosts: Vec<str>, asked_hosts: Vec<str>) 
             fail saved_login_error("The saved login may only be used on ${std.text.join(allowed_hosts, ", ")}, not on $asked. Only turbotab login can change that")
         }
     }
-}
-
-/// Whether a pattern is narrow enough for a login. `*.com` and `*shop.example` would let other people's sites in.
-priv fn is_login_host_pattern(pattern: str) -> bool {
-    if !pattern.contains("*") {
-        return true
-    }
-    if !pattern.starts_with("*.") {
-        return false
-    }
-    let name: str = pattern[2..].clone()
-    !name.contains("*") && name.contains(".") && !name.starts_with(".") && !name.ends_with(".")
 }
 
 /// Whether TurboTab saved the cookies after Chrome last wrote to its own cookie file.
@@ -195,7 +184,7 @@ priv fn read_login_file(folder: str) -> SavedLoginContent needs { std.sys.Fs } f
     try {
         let text = std.sys.Fs.read_text("$folder/$SAVED_LOGIN_FILE_NAME")?
         let content = parse_login_file(text)?
-        if content.allowed_hosts.is_empty() || !content.allowed_hosts.all({ host => is_valid_host_pattern(host) && is_login_host_pattern(host) }) {
+        if content.allowed_hosts.is_empty() || !content.allowed_hosts.all({ host => is_valid_host_pattern(host) && is_one_site_pattern(host) }) {
             fail damaged_login_error(folder)
         }
         content
@@ -218,18 +207,7 @@ priv fn parse_login_file(text: str) -> SavedLoginContent fails { std.json.Bad, s
 priv fn write_login_file(folder: str, content: SavedLoginContent) needs { std.sys.Fs } fails { BrowserError } {
     let hosts = std.text.join(content.allowed_hosts.map({ host => json_string_literal(host) }), ",")
     let text = "{\"allowed_hosts\":[$hosts],\"cookies\":${content.cookies}}\n"
-    try {
-        let file = std.sys.AtomicFile.create("$folder/$SAVED_LOGIN_FILE_NAME", 0o600)?
-        file.write_all(text) catch {
-            e => {
-                file.abort()
-                fail e
-            }
-        }
-        file.commit()?
-    } catch {
-        e => fail login_folder_error(folder, "$e")
-    }
+    replace_private_file("$folder/$SAVED_LOGIN_FILE_NAME", text) catch { e => fail login_folder_error(folder, "$e") }
 }
 
 /// Chrome drops session cookies when it ends, and it cannot read cookies that Chrome on another system wrote,
@@ -302,15 +280,6 @@ priv fn damaged_login_error(folder: str) -> BrowserError {
 
 priv fn login_folder_error(folder: str, reason: str) -> BrowserError {
     saved_login_error("TurboTab could not use the folder $folder for a saved login: $reason")
-}
-
-test "a login is kept to named hosts and the hosts under a name" {
-    for good in ["example.com", "*.example.com", "localhost", "127.0.0.1", "*.app.example.co.uk"] {
-        assert is_login_host_pattern(good)
-    }
-    for wide in ["*.com", "*example.com", "*.*.com", "app.*", "192.168.*", "*..com", "*.com."] {
-        assert !is_login_host_pattern(wide)
-    }
 }
 
 test "a run may use fewer hosts than the login, never others" {

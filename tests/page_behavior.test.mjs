@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { startFixtureServer } from '../bench/fixture_server.mjs';
 import { startTurboTab, TURBOTAB } from '../bench/turbotab_client.mjs';
+import { startScriptedSite } from './scripted_site.mjs';
 
 let site, turbotab, base;
 before(async () => { site = await startFixtureServer(); base = `http://127.0.0.1:${site.port}`; turbotab = startTurboTab(['--allow-private', '127.0.0.1', '--allow-private', 'localhost']); });
@@ -15,7 +16,7 @@ const numberOf = (text, label) => +text.match(new RegExp(`\\[(\\d+) [a-z]+ "${la
 test('the protocol handshake tells the agent what TurboTab is for and lists the six tools', async () => {
   const init = await turbotab.request('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 't', version: '1' } });
   assert.equal(init.result.protocolVersion, '2025-03-26');
-  assert.match(init.result.instructions, /^Use TurboTab to open websites, /);
+  assert.match(init.result.instructions, /^Use TurboTab to open websites and PDFs, /);
   const { tools } = (await turbotab.request('tools/list')).result;
   assert.deepEqual(tools.map(t => t.name), ['open', 'act', 'look', 'read', 'shot', 'tabs']);
   assert.ok((await turbotab.request('nope')).error);
@@ -98,6 +99,26 @@ test('a popup becomes the active tab and tabs can be switched and closed', async
   const tabs = (await turbotab.call('tabs')).text.split('\n').filter(l => /^[ *] \d/.test(l)); assert.equal(tabs.length, 2);
   const active = +tabs.find(l => l.startsWith('*')).slice(2).split(' ')[0];
   assert.match((await turbotab.call('tabs', { close: active })).text, /^\* \d+ "Hard page"/m);
+});
+
+test('a tab that a page opens empty and fills later is read in the same call', async () => {
+  const site = await startScriptedSite();
+  try {
+    site.pages['/ready'] = '<h1>Your tickets</h1>'; site.pages['/slow'] = (req, res) => setTimeout(() => res.end('/ready'), 200);
+    site.pages['/shop'] = `<button onclick="const w=window.open('');setTimeout(()=>{w.location='/ready'},300)">Timer</button> <button onclick="const w=window.open('');fetch('/slow').then(r=>r.text()).then(to=>{w.location=to})">Fetch</button> <button onclick="const w=window.open('');setTimeout(()=>{w.document.body.innerHTML='<h1>Written later</h1>'},300)">Write</button>`;
+    for (const [name, seen] of [['Timer', /# Your tickets/], ['Fetch', /# Your tickets/], ['Write', /# Written later/]]) {
+      await turbotab.call('open', { url: site.url + '/shop' }); const text = await act(`click "${name}"`); assert.match(text, /opened tab \d+, which is now active/); assert.match(text, seen, name);
+    }
+  } finally { site.close(); }
+});
+
+test('an empty tab is not waited for much longer than its timers can take when its page never stops them', async () => {
+  const site = await startScriptedSite();
+  try {
+    site.pages['/ticker'] = `<button onclick="window.open('');const again=()=>setTimeout(again,100);again()">Go</button>`; const times = [];
+    for (let turn = 0; turn < 3; turn++) { await turbotab.call('open', { url: site.url + '/ticker' }); const start = performance.now(); assert.match(await act('click "Go"'), /opened tab \d+/); times.push(performance.now() - start); }
+    assert.ok(Math.min(...times) < 2200, `${times}`);
+  } finally { site.close(); }
 });
 
 test('controls below the screen are scrolled to, and history works', async () => {

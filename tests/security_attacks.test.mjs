@@ -5,11 +5,11 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startFixtureServer } from '../bench/fixture_server.mjs';
-import { TURBOTAB } from '../bench/turbotab_client.mjs';
+import { startTurboTab, TURBOTAB } from '../bench/turbotab_client.mjs';
 import { browserWith, namesLookedUpInNetLog, sleep, startScriptedSite, turboTabsOwnWords, withTurboTab } from './scripted_site.mjs';
 
 let site, pages = {}, hostile, attacks;
@@ -103,10 +103,36 @@ test('killing TurboTab ends Chrome and deletes the profile', () => withTurboTab(
   pages['/x'] = 'x'; await v.call('open', { url: attacks + '/x' });
   const family = descendants(v.child.pid);
   const profile = execFileSync('ps', ['-wwo', 'command', '-p', family.join(',')]).toString().match(/--user-data-dir=(\S+)/)[1]; assert.ok(existsSync(profile));
-  v.child.kill('SIGKILL'); for (let i = 0; i < 60 && existsSync(profile); i++) await sleep(50);
-  assert.equal(existsSync(profile), false);
-  for (const pid of family) assert.throws(() => process.kill(pid, 0));
+  const alive = () => family.filter(pid => { try { return process.kill(pid, 0); } catch { return false; } });
+  v.child.kill('SIGKILL'); for (let i = 0; i < 60 && (existsSync(profile) || alive().length); i++) await sleep(50);
+  assert.equal(existsSync(profile), false); assert.deepEqual(alive(), []);
 }));
+
+// Not Chrome. It ends at once or with its pipe, and leaves a process behind that writes into the profile for half a second.
+const LINGERING_BROWSER = `const fs = require('fs'), { spawn } = require('child_process'), [role, ...args] = process.argv.slice(2);
+  if (role === 'writer') {
+    const file = n => args[0] + '/late-' + n;
+    try { for (let n = 1, end = Date.now() + 500; Date.now() < end; n++) { fs.writeFileSync(file(n), ''); fs.rmSync(file(n - 1), { force: true }); } } catch { /* The profile is gone. */ }
+  } else {
+    const profile = args.find(a => a.startsWith('--user-data-dir=')).slice(16);
+    spawn(process.execPath, [__filename, 'writer', profile], { detached: true, stdio: 'ignore' }).unref();
+    while (!fs.readdirSync(profile).some(name => name.startsWith('late-')));
+    if (role === 'waits') fs.createReadStream('', { fd: 3 }).resume();
+  }`;
+
+test('the profile is deleted although a process of the browser still writes into it', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'turbotab-test-')), script = join(dir, 'browser.cjs'); writeFileSync(script, LINGERING_BROWSER);
+  for (const role of ['ends', 'waits']) {
+    const browser = join(dir, role), temporary = join(dir, role + '-tmp'), profile = () => readdirSync(temporary)[0]; mkdirSync(temporary);
+    writeFileSync(browser, `#!/bin/sh\nexec "${process.execPath}" "${script}" ${role} "$@"\n`, { mode: 0o755 });
+    const turbotab = startTurboTab(['--only', 'localhost'], { TURBOTAB_BROWSER: browser, TMPDIR: temporary }), answer = turbotab.call('open', { url: attacks });
+    if (role === 'ends') { assert.match((await answer).text, /The browser ended without answering/); await turbotab.stop(); }
+    else { while (!(profile() && readdirSync(join(temporary, profile())).some(name => name.startsWith('late-')))) await sleep(5); turbotab.child.kill('SIGKILL'); }
+    for (let i = 0; i < 100 && profile(); i++) await sleep(50);
+    assert.equal(profile(), undefined, `a browser that ${role}`);
+  }
+  rmSync(dir, { recursive: true });
+});
 
 test('every device permission is refused without a prompt', () => withTurboTab(['--only', 'localhost'], {}, async v => {
   pages['/permissions'] = `<p id="out"></p><script>Promise.all(['geolocation','camera','microphone','notifications','clipboard-read','midi','persistent-storage'].map(name =>

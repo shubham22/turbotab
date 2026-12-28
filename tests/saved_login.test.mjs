@@ -5,8 +5,8 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
-import { TURBOTAB } from '../bench/turbotab_client.mjs';
-import { browserWith, sleep, startScriptedSite, withTurboTab } from './scripted_site.mjs';
+import { startTurboTab, TURBOTAB } from '../bench/turbotab_client.mjs';
+import { attachment, browserWith, savedNames, sleep, startScriptedSite, withTurboTab } from './scripted_site.mjs';
 
 // The sign-in window runs without a screen here, and the page may close it in place of the person.
 const SIGN_IN_BROWSER = browserWith({ flag: '--headless=new --blink-settings=allowScriptsToCloseWindows=true' });
@@ -44,6 +44,24 @@ test('a login lasts over runs with session cookies, local storage and IndexedDB'
   const folder = await signedInFolder();
   for (let run = 0; run < 2; run++) await withTurboTab(['--profile', folder], {}, async v => assert.match(await account(v), SIGNED_IN));
   await withTurboTab(['--only', 'app.localhost'], {}, async v => assert.match(await account(v), /Cookies: none/));
+});
+
+test('a file that is still on its way does not keep a login from being saved', async () => {
+  const folder = await signedInFolder(), inbox = newFolder(); site.pages['/endless'] = (req, res) => { res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-disposition': 'attachment; filename="a.bin"' }); const t = setInterval(() => res.write(Buffer.alloc(1000)), 50); res.on('close', () => clearInterval(t)); };
+  site.pages['/wait'] = `<button onclick="this.after('Soon');localStorage.token='newer';setTimeout(()=>location.href='/endless',1500)">Export</button>`; const v = startTurboTab(['--profile', folder, '--downloads', inbox]);
+  await v.call('open', { url: onHost('app.localhost', '/wait') }); await v.call('act', { steps: 'click "Export"' }); await sleep(1900); assert.match((await v.call('look')).text, /Still downloading 1 file/);
+  const t = performance.now(); await v.stop(); assert.ok(performance.now() - t < 4000, 'Chrome ended by itself'); assert.deepEqual(readdirSync(inbox), []);
+  await withTurboTab(['--profile', folder], {}, async v => assert.match(await account(v), /Cookies: remember=r1 session=s1 wide=w1[^]*Storage: newer indexed/));
+});
+
+test('an agent saves and uploads files with a saved login', async () => {
+  const folder = await signedInFolder(), inbox = newFolder(), outbox = newFolder(); mkdirSync(outbox); writeFileSync(join(outbox, 'note.txt'), 'my words');
+  site.pages['/bill'] = (req, res) => (/session=s1/.test(req.headers.cookie ?? '') ? attachment('bill.txt', 'your bill')(req, res) : res.writeHead(403).end());
+  site.pages['/files'] = '<a href="/bill">Bill</a> <input type="file" aria-label="Note" onchange="this.files[0].text().then(t => this.after(t))">';
+  await withTurboTab(['--profile', folder, '--downloads', inbox, '--uploads', `${outbox}@app.localhost`], {}, async v => {
+    await v.call('open', { url: onHost('app.localhost', '/files') }); const { text, failed } = await v.call('act', { steps: 'click "Bill"\nupload "Note" note.txt' });
+    assert.equal(failed, false, text); assert.deepEqual(savedNames(text), ['1-bill.txt'], text); assert.match(text, /my words/); assert.equal(readFileSync(join(inbox, '1-bill.txt'), 'utf8'), 'your bill');
+  });
 });
 
 test('only this user can read a saved login', async () => {

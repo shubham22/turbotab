@@ -166,11 +166,6 @@ test('typing by a name that a field and its button share picks the field', async
   assert.match((await turbotab.call('act', { steps: 'type "Search" cats\npress Enter' })).text, /Found cats/);
 });
 
-test('a PDF file says so in every answer', async () => {
-  site.pages['/a.pdf'] = (req, res) => res.writeHead(200, { 'content-type': 'application/pdf' }).end('%PDF-1.4\n%%EOF');
-  assert.match(await open('/a.pdf'), /This is a PDF/); assert.match((await turbotab.call('read')).text, /This is a PDF/);
-});
-
 test('a page with a web worker is not slowed down', async () => {
   site.pages['/w.js'] = 'postMessage(1)';
   await open('/worker', '<p>Ready</p><script>new Worker("/w.js");new Worker(URL.createObjectURL(new Blob(["1"])))</script>');
@@ -182,6 +177,15 @@ test('removing one frame leaves the others usable', async () => {
   await open('/frames', `<iframe id="ad" src="${site.otherUrl}/ad" height="60"></iframe><iframe src="${site.otherUrl}/pay" height="60"></iframe><button onclick="ad.remove()">Close advert</button>`);
   await sleep(300); assert.match((await turbotab.call('look')).text, /Advert[^]*"Pay"/);
   assert.match(await act('click "Close advert"\nclick "Pay"'), /Paid/);
+});
+
+test('a frame that is removed while it loads holds up nothing', async () => {
+  // Advertising scripts do this. One frame is gone before its site answers, the other one right after the answer began.
+  site.pages['/late'] = (req, res) => { setTimeout(() => res.writeHead(200, { 'content-type': 'text/html' }).end('late'), 4000); };
+  site.pages['/long'] = (req, res) => { res.writeHead(200, { 'content-type': 'text/html' }); res.write('<p>part'); const t = setTimeout(() => res.end(), 4000); res.on('close', () => clearTimeout(t)); };
+  site.pages['/brief'] = '<h1>Shop</h1><button onclick="add(100)">Again</button><script>const add = ms => { for (const src of ["/late", "/long"]) { const f = document.createElement("iframe"); f.src = src; document.body.append(f); setTimeout(() => f.remove(), ms); } }; add(0); add(30);</script>';
+  let started = Date.now(); const text = await open('/brief', site.pages['/brief']); assert.match(text, /Shop/); assert.doesNotMatch(text, /still running|still loading/); assert.ok(Date.now() - started < 2000, 'open took ' + (Date.now() - started) + ' ms');
+  started = Date.now(); assert.doesNotMatch(await act('click "Again"'), /still running|still loading/); assert.ok(Date.now() - started < 2000, 'the click took ' + (Date.now() - started) + ' ms');
 });
 
 test('frames beyond the twelfth are counted, not dropped in silence', async () => {

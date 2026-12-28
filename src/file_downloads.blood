@@ -1,0 +1,733 @@
+/// Files that pages offer for download. Chrome writes each one into a private folder, and TurboTab moves it to the
+/// folder of `--downloads` once it is whole. Without that option every download is refused.
+namespace turbotab
+
+/// Most files that one browser saves.
+const MAX_SAVED_FILES: u64 = 500
+
+/// Most bytes that one browser saves. Files that are still on their way count too.
+const MAX_SAVED_BYTES: u64 = 5_000_000_000
+
+/// How long one answer waits for the files that its steps asked for, in nanoseconds.
+const DOWNLOAD_WAIT_NS: u64 = 30_000_000_000
+
+/// Most downloads that links and scripts may start within `DOWNLOAD_BURST_NS`. Chrome drops every further one without a word.
+const MAX_DOWNLOADS_AT_ONCE: u64 = 10
+
+/// How long Chrome counts them, with a small margin, in nanoseconds.
+const DOWNLOAD_BURST_NS: u64 = 1_050_000_000
+
+/// How long Chrome may take to announce a file that a site sent in place of a page, in nanoseconds. Mostly it takes 3 ms.
+const FILE_ANNOUNCEMENT_WAIT_NS: u64 = 1_000_000_000
+
+/// How long the site may take to send the file of a `save` step again, in nanoseconds.
+const SAVE_START_WAIT_NS: u64 = 15_000_000_000
+
+/// The same for a file in a sandbox, where Chrome mostly refuses the download without a word, in nanoseconds.
+const SANDBOX_SAVE_START_WAIT_NS: u64 = 2_000_000_000
+
+/// How long a file may lie in the arrival folder before TurboTab takes it for one that Chrome never announces, in nanoseconds.
+const UNANNOUNCED_FILE_LIMIT_NS: u64 = 1_000_000_000
+
+/// Most hosts whose files are refused by name. A page that needs more of them gets no file at all any more.
+const MAX_REFUSED_HOSTS: u64 = 100
+
+/// Where the mark of a PDF must stand, in bytes from the start of the file.
+const PDF_MARK_BYTES: u64 = 1_024
+
+/// Longest name of a saved file without the number in front, in bytes.
+const MAX_FILE_NAME_BYTES: u64 = 100
+
+/// Longest ending that counts as the extension of a file name, in bytes.
+const MAX_FILE_EXTENSION_BYTES: u64 = 10
+
+/// Most saved files that one answer names.
+const MAX_NAMED_FILES: u64 = 20
+
+/// What the model reads about a download that TurboTab refused.
+pub const BLOCKED_DOWNLOAD_NOTICE: str = "The page tried to download a file. TurboTab blocks downloads unless it is started with --downloads DIR."
+
+@derive(Copy, Eq, Show)
+priv enum DownloadState {
+    Running
+    Whole
+    /// The server, the network or the disk ended it early.
+    Failed
+}
+
+/// A download that Chrome announced and TurboTab has not moved yet.
+priv struct PageDownload {
+    /// Chrome's id of the download, which is also the name of its file in the arrival folder.
+    guid: str
+    /// The name that the page chose.
+    page_name: str
+    /// Where the file comes from, after every redirect.
+    url: str
+    began_at: u64
+    received_bytes: u64
+    state: DownloadState
+    /// The file on the screen that a `save` step wants to have, if this download is meant to be that file.
+    copy_of: Option<ShownFile>
+}
+
+/// A file that a tab shows instead of a web page, or a PDF inside a page.
+@derive(Copy)
+priv struct ShownFile {
+    is_pdf: bool
+    /// The size of the file, or 0 when Chrome does not know it.
+    bytes: u64
+    /// Whether the site put the file into a sandbox.
+    is_sandboxed: bool
+}
+
+/// A file in the arrival folder that Chrome has not announced.
+priv struct UnannouncedFile {
+    guid: str
+    first_seen_at: u64
+}
+
+/// The downloads of one browser.
+pub struct FileDownloads {
+    /// Absolute path of the folder that whole files end up in. Empty means that every download is refused.
+    pub folder: str
+    /// The folder inside it that Chrome writes to. It is deleted at the end.
+    pub arrival_folder: str
+    /// How many files the current call asked for, with clicks on download links and with addresses that lead to a file.
+    pub asked_for: u64 = 0
+    /// How many downloads Chrome announced since the current call began.
+    priv announced: u64 = 0
+    /// Until when Chrome should announce the file that a site sent in place of a page. 0 when it owes none.
+    priv announcement_due_until: u64 = 0
+    /// Chrome's id of the frame that asked for that page.
+    priv announcement_due_in: str = ""
+    /// When the last downloads began that links or scripts started, the oldest first, at most `MAX_DOWNLOADS_AT_ONCE` of them.
+    priv last_starts: Vec<u64> = []
+    priv under_way: Vec<PageDownload> = []
+    /// What the next announced download should be a copy of, while a `save` step waits for it.
+    priv awaited_copy: Option<ShownFile> = .None
+    /// Public names that led to a private address. No file from there is saved.
+    priv refused_hosts: Vec<str> = []
+    priv saved_files: u64 = 0
+    priv saved_bytes: u64 = 0
+    /// The number in front of the last saved file.
+    priv last_number: u64 = 0
+    /// Lines about saved files that the next answer shows as page text, because the page chose the names.
+    priv saved_lines: Vec<str> = []
+    priv failed: u64 = 0
+    priv unannounced: Vec<UnannouncedFile> = []
+    /// How many files TurboTab deleted because Chrome never announced them.
+    priv dropped: u64 = 0
+}
+
+/// Makes the private folder that Chrome writes to. An empty `folder` refuses every download.
+pub fn FileDownloads.open(folder: str) -> FileDownloads needs { std.sys.Fs, std.sys.Random } fails { BrowserError } {
+    let arrival_folder = if folder.is_empty() { "" } else { std.path.join(folder, ".turbotab-${random_hex_word(8)?}") }
+    if !folder.is_empty() {
+        std.sys.Fs.create_dir_mode(arrival_folder, 0o700) catch {
+            e => fail BrowserError { kind: .Refused, message: "TurboTab cannot write to the folder $folder for downloads. The system reported $e" }
+        }
+    }
+    FileDownloads { folder: folder.clone(), arrival_folder }
+}
+
+/// The parameters of Chrome's command that says what happens to downloads.
+pub fn FileDownloads.chrome_behavior(d: FileDownloads) -> str {
+    if d.folder.is_empty() {
+        return r#"{"behavior":"deny","eventsEnabled":true}"#
+    }
+    "{\"behavior\":\"allowAndName\",\"downloadPath\":${json_string_literal(d.arrival_folder)},\"eventsEnabled\":true}"
+}
+
+/// Counts anew which files a call asks for and which ones Chrome announces.
+pub fn FileDownloads.begin_call(mut d: FileDownloads) {
+    d.asked_for = 0
+    d.announced = 0
+    d.announcement_due_until = 0
+    d.awaited_copy = .None
+}
+
+/// Notes how many files the last step asked for with clicks on download links. Chrome may have announced some of them already.
+pub fn FileDownloads.expect_files(mut d: FileDownloads, count: u64, now: u64) {
+    let noted = if d.asked_for > d.announced { d.asked_for } else { d.announced }
+    d.asked_for += count
+    if d.asked_for > noted {
+        d.note_starts(d.asked_for - noted, now)
+    }
+}
+
+priv fn FileDownloads.note_starts(mut d: FileDownloads, count: u64, now: u64) {
+    for _ in 0..if count > MAX_DOWNLOADS_AT_ONCE { MAX_DOWNLOADS_AT_ONCE } else { count } {
+        d.last_starts.push(now)
+    }
+    let forgotten = if d.last_starts.len() > MAX_DOWNLOADS_AT_ONCE { d.last_starts.len() - MAX_DOWNLOADS_AT_ONCE } else { 0 }
+    d.last_starts = d.last_starts[forgotten..].to_vec()
+}
+
+/// When Chrome takes the next download from a link or a script.
+priv fn FileDownloads.has_room_at(d: FileDownloads) -> u64 {
+    if d.last_starts.len() < MAX_DOWNLOADS_AT_ONCE { 0 } else { d.last_starts[0] + DOWNLOAD_BURST_NS }
+}
+
+/// Notes that a site sent a file in place of the page that a frame asked for. Chrome announces it in a moment.
+pub fn FileDownloads.expect_file_in_place_of_page(mut d: FileDownloads, frame_id: str, now: u64) {
+    d.announcement_due_until = now + FILE_ANNOUNCEMENT_WAIT_NS
+    d.announcement_due_in = frame_id.clone()
+}
+
+/// Stops expecting a file for a frame that the page removed. Chrome never announces it.
+pub fn FileDownloads.expect_no_file_of_frame(mut d: FileDownloads, frame_id: str) {
+    if d.announcement_due_in == frame_id {
+        d.announcement_due_until = 0
+    }
+}
+
+/// Stops expecting files that were asked for and not announced yet, because a link led to a page instead.
+pub fn FileDownloads.expect_no_more(mut d: FileDownloads) {
+    d.asked_for = d.announced
+    d.announcement_due_until = 0
+}
+
+/// How many files the call asked for that Chrome has not announced yet.
+pub fn FileDownloads.missing_files(d: FileDownloads) -> u64 {
+    if d.asked_for > d.announced { d.asked_for - d.announced } else { 0 }
+}
+
+/// Whether Chrome announced a download since the current call began.
+pub fn FileDownloads.has_begun(d: FileDownloads) -> bool {
+    d.announced > 0
+}
+
+priv fn FileDownloads.refuses_host(d: FileDownloads, host: str) -> bool {
+    d.refused_hosts.contains(host) || d.refused_hosts.len() >= MAX_REFUSED_HOSTS
+}
+
+/// Whether some file has not arrived yet, or not even begun to.
+pub fn FileDownloads.is_waiting_for_files(d: FileDownloads) -> bool {
+    d.missing_files() > 0 || d.is_running_since(0)
+}
+
+/// How much of the files under way has arrived.
+priv fn FileDownloads.bytes_so_far(d: FileDownloads) -> u64 {
+    d.under_way.fold(0, { sum, one => sum + one.received_bytes })
+}
+
+priv fn FileDownloads.is_running_since(d: FileDownloads, since: u64) -> bool {
+    d.under_way.any({ one => one.state is .Running && one.began_at >= since })
+}
+
+/// Handles Chrome's events about downloads. No file is moved here, because events must not wait for the disk.
+pub fn BrowserSession.note_download_event(mut b: BrowserSession, name: str, e: std.json.Cursor) needs { std.sys.Clock } fails { std.json.Bad } {
+    if name == "Browser.downloadWillBegin" {
+        return b.note_download_start(e)?
+    }
+    let guid = e.str_or("guid", "")?
+    let state = e.str_or("state", "")?
+    let received = e.field("receivedBytes")?.as_f64()?.to_u64()
+    let expected = e.field("totalBytes")?.as_f64()?.to_u64()
+    let on_their_way: u64 = 0
+    let is_known = false
+    for one in mut b.downloads.under_way {
+        if one.guid == guid {
+            is_known = true
+            one.received_bytes = received
+            if state == "completed" {
+                one.state = .Whole
+            } else if state == "canceled" {
+                one.state = .Failed
+                b.has_failed_download = true
+            }
+        }
+        on_their_way += one.received_bytes
+    }
+    let still_to_come = if expected > received { expected - received } else { 0 }
+    if is_known && state == "inProgress" && b.downloads.saved_bytes + on_their_way + still_to_come > MAX_SAVED_BYTES {
+        b.stop_download_over_limit(guid)
+    }
+}
+
+priv fn BrowserSession.note_download_start(mut b: BrowserSession, e: std.json.Cursor) needs { std.sys.Clock } fails { std.json.Bad } {
+    let guid = e.str_or("guid", "")?
+    let frame_id = e.str_or("frameId", "")?
+    let page_name = e.str_or("suggestedFilename", "")?
+    let tab_of_file: u64 = 0
+    for t in mut b.tabs {
+        if t.frames[0].frame_id == frame_id {
+            t.note_no_page("a file")
+            if t.is_opened_by_page() && !t.has_had_document() {
+                tab_of_file = t.number
+            }
+        }
+    }
+    b.close_unused_tab(tab_of_file, "a file")
+    b.downloads.announced += 1
+    b.downloads.announcement_due_until = 0
+    let now = std.sys.Clock.now()
+    if b.downloads.announced > b.downloads.asked_for {
+        b.downloads.note_starts(1, now)
+    }
+    if b.downloads.folder.is_empty() {
+        b.has_failed_download = true
+        // Chrome rewrites punctuation in file names, which would hide a secret from redaction.
+        if b.vault.is_empty() {
+            b.add_page_quote("blocked download", page_name)
+        }
+        return b.add_notice(BLOCKED_DOWNLOAD_NOTICE)
+    }
+    let copy_of = std.mem.replace(mut b.downloads.awaited_copy, .None)
+    b.downloads.under_way.push(PageDownload { guid: guid.clone(), page_name: page_name.clone(), url: e.str_or("url", "")?, began_at: now, received_bytes: 0, state: .Running, copy_of })
+    if b.downloads.saved_files + b.downloads.under_way.len() > MAX_SAVED_FILES {
+        b.stop_download_over_limit(guid)
+    }
+    b.cancel_refused_downloads()
+}
+
+/// Saves no file from this host any more, because its public name led to a private address.
+pub fn BrowserSession.refuse_downloads_from(mut b: BrowserSession, host: str) {
+    if !b.downloads.refuses_host(host) {
+        b.downloads.refused_hosts.push(host.clone())
+    }
+    b.cancel_refused_downloads()
+}
+
+priv fn BrowserSession.cancel_refused_downloads(mut b: BrowserSession) {
+    for one in b.downloads.under_way.clone() {
+        if one.state is .Running && b.downloads.refuses_host(url_host(one.url)) {
+            b.cancel_download(one.guid)
+        }
+    }
+}
+
+priv fn BrowserSession.stop_download_over_limit(mut b: BrowserSession, guid: str) {
+    b.cancel_download(guid)
+    let stopped = guid.clone()
+    b.downloads.under_way.retain { one => one.guid != stopped }
+    b.has_failed_download = true
+    let notice = "TurboTab stopped a download, because one browser saves at most $MAX_SAVED_FILES files and ${MAX_SAVED_BYTES / 1_000_000_000} GB. Restart TurboTab to save more."
+    if !b.notices.contains(notice) {
+        b.add_notice(notice)
+    }
+}
+
+/// Ends a download, which also deletes its unfinished file. The answer of Chrome does not matter.
+priv fn BrowserSession.cancel_download(mut b: BrowserSession, guid: str) {
+    let _ = b.queue_page_command(CdpSessionId { raw: "" }, "Browser.cancelDownload", "{\"guid\":${json_string_literal(guid)}}")
+}
+
+/// Stops everything that is still on its way. Chrome does not quit by itself before that, and only then does it write a
+/// saved login to its files.
+pub fn BrowserSession.stop_running_downloads(mut b: BrowserSession) needs { std.sys.Fs } {
+    if b.downloads.folder.is_empty() {
+        return
+    }
+    for one in b.downloads.under_way.clone() {
+        b.cancel_download(one.guid)
+    }
+    for entry in (try std.sys.Fs.list(b.downloads.arrival_folder)).ok() ?? [] {
+        b.cancel_download(entry.name.replace(".crdownload", ""))
+    }
+    let _ = (try b.pipe.flush_commands()).ok()
+}
+
+/// Waits until Chrome takes one more download, so that a step can ask for it. Without many files right before there is no wait.
+pub fn BrowserSession.await_room_for_download(mut b: BrowserSession) needs { std.sys.Clock } fails { BrowserError } {
+    let now = std.sys.Clock.now()
+    let has_room_at = b.downloads.has_room_at()
+    if now < has_room_at {
+        b.handle_messages_for(has_room_at - now)?
+    }
+}
+
+/// Waits until Chrome has announced more than `known` downloads of this call, for at most `limit_ns`.
+pub fn BrowserSession.await_another_download(mut b: BrowserSession, known: u64, limit_ns: u64) needs { std.sys.Clock } fails { BrowserError } {
+    let now = std.sys.Clock.now()
+    let deadline = now + limit_ns
+    while now < deadline && b.downloads.announced <= known {
+        let _ = b.handle_next_message(deadline - now)?
+        now = std.sys.Clock.now()
+    }
+}
+
+/// Waits until Chrome has announced every file that the call asked for, for at most `limit_ns`. The request for such a file
+/// belongs to no page, so nothing else shows that one is on its way. A file that came in place of a page is announced soon.
+/// Returns whether there was anything to wait for.
+pub fn BrowserSession.await_asked_files(mut b: BrowserSession, limit_ns: u64) -> bool needs { std.sys.Clock } fails { BrowserError } {
+    let has_waited = false
+    let now = std.sys.Clock.now()
+    // A page can load a frame that owes a file again and again, so this wait has an end of its own.
+    let last = now + FILE_ANNOUNCEMENT_WAIT_NS
+    while now < last && now < b.downloads.announcement_due_until {
+        has_waited = true
+        let due = b.downloads.announcement_due_until
+        let _ = b.handle_next_message(if due < last { due - now } else { last - now })?
+        now = std.sys.Clock.now()
+    }
+    let deadline = now + limit_ns
+    while now < deadline && b.downloads.missing_files() > 0 {
+        has_waited = true
+        let _ = b.handle_next_message(deadline - now)?
+        now = std.sys.Clock.now()
+    }
+    let missing = b.downloads.missing_files()
+    if missing > 0 {
+        b.add_notice("Still waiting for the site to send ${counted(missing, "file")}. Do not click again. A later answer reports what arrives.")
+    }
+    has_waited
+}
+
+/// Waits until the downloads that began at `since` or later have ended, but not longer than an answer may take.
+/// Returns whether there was anything to wait for.
+pub fn BrowserSession.await_downloads(mut b: BrowserSession, since: u64) -> bool needs { std.sys.Clock } fails { BrowserError } {
+    let now = std.sys.Clock.now()
+    let deadline = now + DOWNLOAD_WAIT_NS
+    let has_waited = false
+    while now < deadline && b.downloads.is_running_since(since) {
+        has_waited = true
+        let _ = b.handle_next_message(deadline - now)?
+        now = std.sys.Clock.now()
+    }
+    has_waited
+}
+
+/// Waits until every file has arrived, as long as bytes keep coming. A single command needs it, because its browser
+/// and with it every download ends with the command.
+pub fn BrowserSession.await_every_download(mut b: BrowserSession) needs { std.sys.Clock } fails { BrowserError } {
+    let now = std.sys.Clock.now()
+    let deadline = now + DOWNLOAD_WAIT_NS
+    while now < deadline && b.downloads.missing_files() > 0 && !b.downloads.folder.is_empty() {
+        let _ = b.handle_next_message(deadline - now)?
+        now = std.sys.Clock.now()
+    }
+    let received = b.downloads.bytes_so_far()
+    while b.await_downloads(0)? {
+        let so_far = b.downloads.bytes_so_far()
+        if so_far == received {
+            return
+        }
+        received = so_far
+    }
+}
+
+/// Saves the file that the tab shows, which can be a PDF, a picture or a text, or the only PDF inside a page. Chrome's
+/// viewer gives out the PDF that it shows. For everything else Chrome asks the site for the file again.
+pub fn BrowserSession.save_shown_file(mut b: BrowserSession, tab: u64) needs { std.sys.Clock } fails { BrowserError } {
+    if b.downloads.folder.is_empty() {
+        fail BrowserError { kind: .Refused, message: "Nothing was saved. TurboTab saves files only when it is started with --downloads DIR" }
+    }
+    if b.shows_secret_as_text()? {
+        fail BrowserError { kind: .Refused, message: "Nothing was saved. The page shows a secret as plain text" }
+    }
+    b.discover_child_frames(tab)?
+    let found: Vec<ShownFile> = []
+    let holder: u64 = 0
+    let frame: u64 = 0
+    while tab < b.tabs.len() && frame < b.tabs[tab].frames.len() {
+        if b.call_page_agent(tab, frame, "turbotab.shownFile()")? is .Some(json) && json != "null" {
+            found.push(parse_shown_file(json)?)
+            holder = frame
+        }
+        frame += 1
+    }
+    if found.len() != 1 {
+        fail BrowserError { kind: .StepFailed, message: if found.is_empty() { "This tab shows a web page. The step save keeps a PDF, a picture or a text file" } else { "The page shows ${found.len()} PDFs. Open one of them in the tab first" } }
+    }
+    let shown = found[0]
+    if shown.is_pdf {
+        // The step before may have just opened the PDF, and the viewer has its text only once the file is there.
+        let _ = b.text_of_pdf(tab, holder, false, std.sys.Clock.now())?
+    }
+    let known = b.downloads.announced
+    b.downloads.awaited_copy = .Some(shown)
+    if !shown.is_pdf || !b.press_save_in_pdf_viewer(tab, holder)? {
+        let _ = b.call_page_agent(tab, holder, "turbotab.saveShownFile()")?
+    }
+    b.await_another_download(known, if shown.is_sandboxed { SANDBOX_SAVE_START_WAIT_NS } else { SAVE_START_WAIT_NS })?
+    b.downloads.awaited_copy = .None
+    if b.downloads.announced <= known {
+        fail BrowserError { kind: .StepFailed, message: "Nothing was saved. ${if shown.is_sandboxed { "The site put this file into a sandbox, where Chrome allows no downloads" } else { "The site did not send the file again" }}" }
+    }
+}
+
+priv fn parse_shown_file(json: str) -> ShownFile fails { BrowserError } {
+    try {
+        let file = std.json.Cursor.new(json)
+        ShownFile { is_pdf: file.field("pdf")?.as_bool()?, bytes: file.field("bytes")?.as_f64()?.to_u64(), is_sandboxed: file.field("boxed")?.as_bool()? }
+    } catch {
+        _ => fail unreadable_reply_error()
+    }
+}
+
+/// Presses the button with which Chrome's viewer saves the PDF in the frame `holder`. Returns false when the viewer has none,
+/// as for a PDF with a password.
+priv fn BrowserSession.press_save_in_pdf_viewer(mut b: BrowserSession, tab: u64, holder: u64) -> bool needs { std.sys.Clock } fails { BrowserError } {
+    if tab >= b.tabs.len() || holder >= b.tabs[tab].frames.len() {
+        return false
+    }
+    let holder_id = b.tabs[tab].frames[holder].frame_id.clone()
+    let frame: u64 = 1
+    while tab < b.tabs.len() && frame < b.tabs[tab].frames.len() {
+        if b.tabs[tab].frames[frame].is_inside(holder_id, holder) && b.call_page_agent(tab, frame, "turbotab.savePdf()")? == .Some("true") {
+            return true
+        }
+        frame += 1
+    }
+    false
+}
+
+/// Moves whole files to the folder for downloads and removes what is left of all others. The next answer tells the model.
+pub fn BrowserSession.move_whole_downloads(mut b: BrowserSession) needs { std.sys.Fs } {
+    let still_running: Vec<PageDownload> = []
+    for one in std.mem.replace(mut b.downloads.under_way, []) {
+        if one.state is .Running {
+            still_running.push(one.clone())
+            continue
+        }
+        let arrived = std.path.join(b.downloads.arrival_folder, one.guid)
+        if !b.may_keep_download(one, arrived) || !b.keep_download(one, arrived) {
+            b.downloads.failed += 1
+            b.has_failed_download = true
+            for left in [arrived, "$arrived.crdownload"] {
+                let _ = (try std.sys.Fs.remove(left)).ok()
+            }
+        }
+    }
+    b.downloads.under_way = still_running
+}
+
+/// Whether a download that ended left the whole file that was asked for. A site can answer differently when Chrome asks it
+/// for a shown file again, and then the model hears of it.
+priv fn BrowserSession.may_keep_download(mut b: BrowserSession, one: PageDownload, arrived: str) -> bool needs { std.sys.Fs } {
+    if b.downloads.refuses_host(url_host(one.url)) {
+        return false
+    }
+    let is_whole = one.state is .Whole
+    let Option.Some(shown) = one.copy_of else { return is_whole }
+    if !is_whole {
+        b.add_notice("Chrome could not get the shown file a second time. The tab still shows it.")
+        return false
+    }
+    if shown.is_pdf {
+        let is_pdf = begins_like_pdf(arrived)
+        if !is_pdf {
+            b.add_notice("The site sent something else when Chrome asked for the PDF again, so TurboTab did not keep it. The tab still shows the PDF.")
+        }
+        return is_pdf
+    }
+    let bytes = if (try std.sys.Fs.stat(arrived)).ok() is .Some(found) { found.len } else { 0 }
+    if shown.bytes != 0 && bytes != shown.bytes {
+        b.add_notice("The site sent $bytes bytes when Chrome asked for the file again. The file in the tab has ${shown.bytes} bytes, so the saved one may say something else.")
+    }
+    true
+}
+
+priv fn begins_like_pdf(path: str) -> bool needs { std.sys.Fs } {
+    let start = std.bytes.Bytes.new()
+    let file = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => return false }
+    let _ = (try std.sys.Fs.read_at(file, 0, PDF_MARK_BYTES, mut start)).ok()
+    std.sys.Fs.close_quiet(move file)
+    start.into_str_lossy().contains("%PDF-")
+}
+
+/// Gives a whole file its place in the folder for downloads, and returns whether that worked.
+priv fn BrowserSession.keep_download(mut b: BrowserSession, one: PageDownload, arrived: str) -> bool needs { std.sys.Fs } {
+    let name = if b.vault.is_in_file_name(one.page_name) { "download" } else { safe_file_name(one.page_name) }
+    let line = b.downloads.move_file(arrived, name) catch {
+        e => {
+            b.add_notice("TurboTab could not move a download to ${b.downloads.folder}. The system reported $e.")
+            return false
+        }
+    }
+    // With a secret around, the page's own name could show it in letters that the saved name lost.
+    let own_name = if b.vault.is_empty() && !std.text.is_ascii(one.page_name) { ", which the page calls ${b.quote_page_text(one.page_name)}" } else { "" }
+    b.downloads.saved_lines.push("$line$own_name")
+    true
+}
+
+/// Gives a whole file its final name and returns the line that tells the model. An empty file reserves the name first, so
+/// nothing is ever written over another file or through a link.
+priv fn FileDownloads.move_file(mut d: FileDownloads, arrived: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    loop {
+        // The number also keeps a page from choosing a whole name, such as one that a tool reads by itself.
+        d.last_number += 1
+        let numbered = "${d.last_number}-$name"
+        let path = std.path.join(d.folder, numbered)
+        let reserved = std.sys.Fs.open(path, .CreateNew) catch {
+            std.sys.IoError { kind: .Exists, .. } => continue,
+            e => fail e,
+        }
+        std.sys.Fs.close_quiet(move reserved)
+        std.sys.Fs.rename(arrived, path) catch {
+            e => {
+                let _ = (try std.sys.Fs.remove(path)).ok()
+                fail e
+            }
+        }
+        let bytes = std.sys.Fs.stat(path)?.len
+        d.saved_files += 1
+        d.saved_bytes += bytes
+        return "saved file \"$numbered\" ($bytes bytes)"
+    }
+}
+
+/// Looks after the files that Chrome writes. Chrome does not announce a download whose frame was removed at once, so a page
+/// could fill the disk unseen. A file that stays unannounced is stopped and deleted.
+pub fn BrowserSession.tend_downloads(mut b: BrowserSession) needs { std.sys.Fs, std.sys.Clock } fails { BrowserError } {
+    if b.downloads.folder.is_empty() {
+        return
+    }
+    let now = std.sys.Clock.now()
+    let unannounced: Vec<UnannouncedFile> = []
+    for entry in (try std.sys.Fs.list(b.downloads.arrival_folder)).ok() ?? [] {
+        let guid = entry.name.replace(".crdownload", "")
+        if b.downloads.under_way.any({ one => one.guid == guid }) {
+            continue
+        }
+        let first_seen_at = if b.downloads.unannounced.find({ file => file.guid == guid }) is .Some(file) { file.first_seen_at } else { now }
+        if now >= first_seen_at + UNANNOUNCED_FILE_LIMIT_NS {
+            b.cancel_download(guid)
+            let _ = (try std.sys.Fs.remove(std.path.join(b.downloads.arrival_folder, entry.name))).ok()
+            b.downloads.dropped += 1
+        } else {
+            unannounced.push(UnannouncedFile { guid, first_seen_at })
+        }
+    }
+    b.downloads.unannounced = unannounced
+    b.pipe.flush_commands()?
+    b.move_whole_downloads()
+}
+
+/// Puts everything new about downloads into the next answer. Names stay page text, because the page chose them.
+pub fn BrowserSession.report_downloads(mut b: BrowserSession) needs { std.sys.Fs, std.sys.Clock } fails { BrowserError } {
+    b.tend_downloads()?
+    let lines = std.mem.replace(mut b.downloads.saved_lines, [])
+    if !lines.is_empty() {
+        b.add_notice("TurboTab saved ${counted(lines.len(), "file")} in ${b.downloads.folder}.")
+        let more = lines.len()
+        lines.truncate(MAX_NAMED_FILES)
+        more -= lines.len()
+        if more > 0 {
+            lines.push("and $more more")
+        }
+        b.page_quotes.push(std.text.join(lines, "\n"))
+    }
+    let failed = std.mem.replace(mut b.downloads.failed, 0)
+    if failed > 0 {
+        b.add_notice("${counted(failed, "download")} failed and left no file.")
+    }
+    let dropped = std.mem.replace(mut b.downloads.dropped, 0)
+    if dropped > 0 {
+        b.add_notice("TurboTab dropped ${counted(dropped, "file")}, because the page removed ${if dropped == 1 { "the frame that asked for it" } else { "the frames that asked for them" }}.")
+    }
+    let running = b.downloads.under_way.len()
+    if running > 0 {
+        let bytes = b.downloads.under_way.fold(0, { sum, one => sum + one.received_bytes })
+        b.add_notice("Still downloading ${counted(running, "file")}, $bytes bytes so far. Do not start the download again. The step wait 1000 waits for it.")
+    }
+}
+
+priv fn counted(n: u64, what: str) -> str {
+    if n == 1 { "1 $what" } else { "$n ${what}s" }
+}
+
+/// What a file is called on this computer. Of the name that the page chose, only ASCII letters, digits, dots, hyphens and
+/// underscores stay, because other characters can mean something to a shell or hide the real ending.
+priv fn safe_file_name(page_name: str) -> str {
+    let plain = ""
+    for i in 0..page_name.len() {
+        let c = page_name.byte(i)
+        if std.text.is_ascii_alnum(c) || c == '.' || c == '_' {
+            plain.push_byte(c)
+        } else if !plain.ends_with("-") {
+            plain.push("-")
+        }
+    }
+    plain = plain.replace("-.", ".")
+    let dot = (try plain.rfind(".")).ok() ?? plain.len()
+    let extension: str = if plain.len() - dot > 1 && plain.len() - dot - 1 <= MAX_FILE_EXTENSION_BYTES { plain[dot..].clone() } else { "" }
+    let base: str = plain[0..plain.len() - extension.len()].clone()
+    if base.len() + extension.len() > MAX_FILE_NAME_BYTES {
+        base = base[0..MAX_FILE_NAME_BYTES - extension.len()].clone()
+    }
+    while base.starts_with(".") || base.starts_with("-") {
+        base = base[1..].clone()
+    }
+    while base.ends_with(".") || base.ends_with("-") {
+        base = base[0..base.len() - 1].clone()
+    }
+    "${if base.is_empty() { "download" } else { base }}$extension"
+}
+
+test "a file is moved under a new number and never over another file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/in/.arrivals")?
+        std.sys.Fs.write("/in/1-report.pdf", b"mine")?
+        std.sys.Fs.write("/in/.arrivals/first", b"new one")?
+        std.sys.Fs.write("/in/.arrivals/second", b"x")?
+        let d = FileDownloads { folder: "/in", arrival_folder: "/in/.arrivals" }
+        assert d.move_file("/in/.arrivals/first", "report.pdf")? == "saved file \"2-report.pdf\" (7 bytes)"
+        assert d.move_file("/in/.arrivals/second", "CLAUDE.md")? == "saved file \"3-CLAUDE.md\" (1 bytes)"
+        assert std.sys.Fs.read_text("/in/1-report.pdf")? == "mine" && std.sys.Fs.read_text("/in/2-report.pdf")? == "new one"
+        assert (try d.move_file("/in/.arrivals/none", "x.txt")) is .Err(_)
+        assert !(std.sys.Fs.exists("/in/4-x.txt")?) && d.saved_files == 2 && d.saved_bytes == 8
+    }
+}
+
+test "a PDF is known by the mark near its start" {
+    provide { std.sys.MemFs } {
+        for (path, text, is_pdf) in [("/a", "%PDF-1.7 rest", true), ("/b", "${" ".repeat(200)}%PDF-1.4", true), ("/c", "<h1>This link was used</h1>", false), ("/d", "${" ".repeat(2000)}%PDF-1.4", false), ("/e", "", false)] {
+            std.sys.Fs.write(path, std.bytes.of_str(text))?
+            assert begins_like_pdf(path) == is_pdf
+        }
+        assert !begins_like_pdf("/none")
+    }
+}
+
+test "the eleventh download of a second waits, also when the ten before came from several steps" {
+    let d = FileDownloads { folder: "/in", arrival_folder: "/in/.arrivals" }
+    d.expect_files(4, 1_000)
+    d.expect_files(5, 2_000)
+    assert d.has_room_at() == 0
+    d.expect_files(1, 3_000)
+    assert d.has_room_at() == 1_000 + DOWNLOAD_BURST_NS
+    d.begin_call()
+    d.expect_files(4, 4_000)
+    assert d.has_room_at() == 2_000 + DOWNLOAD_BURST_NS
+    d.expect_files(1_000_000, 5_000)
+    assert d.has_room_at() == 5_000 + DOWNLOAD_BURST_NS && d.asked_for == 1_000_004
+}
+
+test "a file that Chrome announces before its click is counted takes one place, not two" {
+    let d = FileDownloads { folder: "/in", arrival_folder: "/in/.arrivals" }
+    for _ in 0..MAX_DOWNLOADS_AT_ONCE - 1 {
+        d.announced += 1
+        d.note_starts(1, 1_000)
+        d.expect_files(1, 1_000)
+    }
+    assert d.last_starts.len() == MAX_DOWNLOADS_AT_ONCE - 1 && d.has_room_at() == 0
+}
+
+test "too many hosts at private addresses end all downloads" {
+    let d = FileDownloads { folder: "/in", arrival_folder: "/in/.arrivals" }
+    for i in 0..MAX_REFUSED_HOSTS {
+        assert !d.refuses_host("shop.example")
+        d.refused_hosts.push("h$i.evil.example")
+    }
+    assert d.refuses_host("h0.evil.example") && d.refuses_host("shop.example")
+}
+
+test "a saved file has a plain name with its real ending" {
+    for (page_name, name) in [
+        ("report.pdf", "report.pdf"),
+        ("Q3 report (final).tar.gz", "Q3-report-final.tar.gz"),
+        ("../../.zshrc", "download.zshrc"),
+        ("отчёт.pdf", "download.pdf"),
+        ("", "download"),
+        ("...", "download"),
+        ("a$(touch x);`id`.sh", "a-touch-x-id.sh"),
+        ("photo\u{202E}gpj.exe", "photo-gpj.exe"),
+        ("notes.and-a-very-long-ending", "notes.and-a-very-long-ending"),
+    ] {
+        assert safe_file_name(page_name) == name
+    }
+    let long = safe_file_name("${"x".repeat(300)}.csv")
+    assert long.len() == MAX_FILE_NAME_BYTES && long.ends_with("x.csv")
+}

@@ -12,16 +12,31 @@ pub enum StepTarget {
     Name(str)
 }
 
+/// Where a step of the mouse goes.
+@derive(Eq, Show)
+pub enum MouseTarget {
+    Control(StepTarget)
+    /// A place in the last picture of the page, in pixels. A canvas needs it, because nothing drawn on it has a number.
+    Place { x: u64, y: u64 }
+}
+
 /// One thing to do on the page.
 @derive(Eq, Show)
 pub enum PageStep {
-    Click { target: StepTarget }
-    Hover { target: StepTarget }
+    Click { target: MouseTarget }
+    DoubleClick { target: MouseTarget }
+    Hover { target: MouseTarget }
+    /// Presses the mouse button in one place and lets it go in another.
+    Drag { from: MouseTarget, to: MouseTarget }
     /// Replaces what the field contains. In a text area `\n` starts a new line and `\\` is a backslash.
     TypeText { target: StepTarget, text: str }
     /// Types a secret the model only knows by name.
     TypeSecret { target: StepTarget, name: str }
     SelectOption { target: StepTarget, option: str }
+    /// Gives files of this computer to the file picker that the control opens.
+    UploadFiles { target: StepTarget, files: Vec<str> }
+    /// Saves the file that the tab shows.
+    SaveShownFile
     PressKey { key: str }
     /// Scrolls the page `up`, `down`, to the `top` or to the `bottom`.
     ScrollPage { place: str }
@@ -35,6 +50,14 @@ pub enum PageStep {
     MoveInHistory { way: str }
     /// How the next confirm or prompt dialogs are answered.
     AnswerDialogs { accept: bool }
+}
+
+/// Whether a step goes to a place in a picture, so that only a picture shows what it did.
+pub fn PageStep.is_at_place(step: PageStep) -> bool {
+    match step {
+        .Click { target: .Place { .. } } | .DoubleClick { target: .Place { .. } } | .Hover { target: .Place { .. } } | .Drag { from: .Place { .. }, .. } | .Drag { to: .Place { .. }, .. } => true,
+        _ => false,
+    }
 }
 
 /// Reads one step per line. Blank lines are skipped.
@@ -58,8 +81,18 @@ pub fn parse_page_steps(script: str) -> Vec<PageStep> fails { BrowserError } {
 priv fn parse_page_step(line: str) -> PageStep fails { BrowserError } {
     let (verb, rest) = split_first_word(line)
     match verb {
-        "click" => .Click { target: parse_only_target(line, rest)? },
-        "hover" => .Hover { target: parse_only_target(line, rest)? },
+        "click" => .Click { target: parse_only_mouse_target(line, rest)? },
+        "doubleclick" | "dblclick" | "double_click" => .DoubleClick { target: parse_only_mouse_target(line, rest)? },
+        "hover" => .Hover { target: parse_only_mouse_target(line, rest)? },
+        "drag" => {
+            let (from, tail) = parse_mouse_target(line, rest)?
+            let (joint, after) = split_first_word(tail)
+            let end = if joint == "to" || joint == "->" { after } else { tail }
+            if end.is_empty() {
+                fail unreadable_step(line, "A drag needs two ends, as in drag 12 to 15")
+            }
+            .Drag { from, to: parse_only_mouse_target(line, end)? }
+        },
         "type" => {
             let (target, text) = parse_target(line, rest)?
             .TypeText { target, text }
@@ -72,6 +105,11 @@ priv fn parse_page_step(line: str) -> PageStep fails { BrowserError } {
             let (target, option) = parse_target(line, rest)?
             .SelectOption { target, option: unquoted(required(line, option, "an option")?) }
         },
+        "upload" => {
+            let (target, names) = parse_target(line, rest)?
+            .UploadFiles { target, files: parse_file_names(line, names)? }
+        },
+        "save" => if rest.is_empty() { .SaveShownFile } else { fail unreadable_step(line, "save takes no name. It keeps the file that the tab shows") },
         "press" => .PressKey { key: required(line, rest, "a key")? },
         "scroll" => match rest {
             "up" | "down" | "top" | "bottom" => .ScrollPage { place: rest.clone() },
@@ -89,7 +127,7 @@ priv fn parse_page_step(line: str) -> PageStep fails { BrowserError } {
             "dismiss" => .AnswerDialogs { accept: false },
             _ => fail unreadable_step(line, "Write dialogs accept or dialogs dismiss"),
         },
-        _ => fail unreadable_step(line, "Known steps are click, type, secret, select, press, scroll, hover, wait, open, back, forward, reload and dialogs"),
+        _ => fail unreadable_step(line, "Known steps are click, doubleclick, hover, drag, type, secret, select, upload, save, press, scroll, wait, open, back, forward, reload and dialogs"),
     }
 }
 
@@ -134,6 +172,55 @@ priv fn parse_only_target(line: str, rest: str) -> StepTarget fails { BrowserErr
     target
 }
 
+/// Reads `12 rest`, `"Name" rest` or `640,300 rest`.
+priv fn parse_mouse_target(line: str, rest: str) -> (MouseTarget, str) fails { BrowserError } {
+    if parse_place(rest) is .Some(found) {
+        return found
+    }
+    let (control, tail) = parse_target(line, rest)?
+    (.Control(control), tail)
+}
+
+priv fn parse_only_mouse_target(line: str, rest: str) -> MouseTarget fails { BrowserError } {
+    let (target, tail) = parse_mouse_target(line, rest)?
+    if !tail.is_empty() {
+        fail unreadable_step(line, "Nothing may follow the control. Put a control name in double quotes")
+    }
+    target
+}
+
+/// Reads a place such as `640,300`, also as `640, 300` or `(640, 300)`. `.None` when the text starts with something else.
+priv fn parse_place(text: str) -> Option<(MouseTarget, str)> {
+    let in_brackets = text.starts_with("(")
+    let bare: str = if in_brackets { text[1..].clone() } else { text.clone() }
+    let Option.Some(comma) = (try bare.find(",")).ok() else { return .None }
+    let Option.Some(x) = (try bare[0..comma].trim().parse_u64()).ok() else { return .None }
+    let rest = bare[comma + 1..].trim()
+    let end = std.text.find_byte_from(rest, 0, { b => b < '0' || b > '9' }) ?? rest.len()
+    let Option.Some(y) = (try rest[0..end].parse_u64()).ok() else { return .None }
+    let tail = rest[end..].trim()
+    if in_brackets && tail.starts_with(")") {
+        tail = tail[1..].trim()
+    }
+    .Some((.Place { x, y }, tail))
+}
+
+/// Reads one file name, or several with `|` between them, each with or without quotes. A `|` inside quotes belongs to the name.
+priv fn parse_file_names(line: str, text: str) -> Vec<str> fails { BrowserError } {
+    let names: Vec<str> = []
+    let start: u64 = 0
+    let in_quotes = false
+    for i in 0..text.len() + 1 {
+        if i < text.len() && text.byte(i) == '"' {
+            in_quotes = !in_quotes
+        } else if i == text.len() || text.byte(i) == '|' && !in_quotes {
+            names.push(unquoted(required(line, text[start..i].trim(), "the name of a file")?))
+            start = i + 1
+        }
+    }
+    names
+}
+
 /// Turns `\n` into a line break and `\\` into one backslash. Any other backslash stays.
 pub fn unescape_line_breaks(text: str) -> str {
     let out = std.text.with_capacity(text.len())
@@ -170,7 +257,7 @@ priv fn unquoted(text: str) -> str {
 test "every step form is read" {
     let steps = parse_page_steps("click 12\n\n  type 3 ada@example.com \ntype \"Full name\" Ada \"The First\"\nselect 4 New York\npress Control+a\nscroll\nscroll 9\nwait Order placed\nwait 250\nback\ndialogs accept\nsecret 5 SHOP_PASSWORD")?
     assert steps == [
-        .Click { target: .Number(12) },
+        .Click { target: .Control(.Number(12)) },
         .TypeText { target: .Number(3), text: "ada@example.com" },
         .TypeText { target: .Name("Full name"), text: "Ada \"The First\"" },
         .SelectOption { target: .Number(4), option: "New York" },
@@ -185,8 +272,40 @@ test "every step form is read" {
     ]
 }
 
+test "the steps of the mouse take a control or a place" {
+    let card: MouseTarget = .Control(.Name("Card, A"))
+    let done: MouseTarget = .Control(.Number(15))
+    let place: MouseTarget = .Place { x: 640, y: 300 }
+    for script in ["click 640,300", "click 640, 300", "click (640, 300)"] {
+        assert parse_page_steps(script)? == [.Click { target: place.clone() }]
+    }
+    for script in ["doubleclick 15", "dblclick 15"] {
+        assert parse_page_steps(script)? == [.DoubleClick { target: done.clone() }]
+    }
+    for script in ["drag \"Card, A\" to 15", "drag \"Card, A\" 15", "drag \"Card, A\" -> 15"] {
+        assert parse_page_steps(script)? == [.Drag { from: card.clone(), to: done.clone() }]
+    }
+    assert parse_page_steps("drag 640,300 to (640, 300)\nhover 640,300")? == [.Drag { from: place.clone(), to: place.clone() }, .Hover { target: place }]
+}
+
+test "a drag with one end says that it needs two" {
+    for script in ["drag 12", "drag 12 to", "drag \"Card\" ->"] {
+        assert (try parse_page_steps(script)) is .Err(problem) && problem.message.contains("A drag needs two ends")
+    }
+}
+
+test "files are named one by one or with bars between them" {
+    let steps = parse_page_steps("upload 12 my report.pdf\nupload \"Attach a file\" \"a.pdf\" | b c.png\nupload 3 \"Q3 | final.pdf\"|b.png\nsave")?
+    assert steps == [
+        .UploadFiles { target: .Number(12), files: ["my report.pdf"] },
+        .UploadFiles { target: .Name("Attach a file"), files: ["a.pdf", "b c.png"] },
+        .UploadFiles { target: .Number(3), files: ["Q3 | final.pdf", "b.png"] },
+        .SaveShownFile,
+    ]
+}
+
 test "a step that cannot be read stops the whole call before anything runs" {
-    for bad in ["", "tap 3", "click", "click Buy now", "click 3 4", "type \"Name", "wait 99999", "select 4", "dialogs maybe"] {
+    for bad in ["", "tap 3", "click", "click Buy now", "click 3 4", "click 3,", "click 3,4 5", "drag 3", "drag 3 to", "drag 3 to 4 5", "type 3,4 hello", "type \"Name", "wait 99999", "select 4", "upload 4", "upload 4 a.pdf |", "upload a.pdf", "save report.pdf", "dialogs maybe"] {
         assert (try parse_page_steps(bad)) is .Err(_)
     }
 }

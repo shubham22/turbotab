@@ -135,6 +135,8 @@ test('scrolling moves a frame that fills the window', async () => {
     await open('/full', `<body style="margin:0;overflow:hidden"><iframe src="${origin}/long" style="width:100vw;height:100vh;border:0"></iframe>`); await sleep(150); await turbotab.call('look');
     assert.match(await act('scroll bottom'), /Row 199/, origin); assert.match(await act('scroll bottom'), /cannot scroll further/);
   }
+  await open('/full', `<body style="margin:0;overflow:hidden"><main>Short text</main><iframe src="${site.otherUrl}/long" style="width:100vw;height:95vh;border:0"></iframe>`); await sleep(150); await turbotab.call('look');
+  assert.match((await turbotab.call('read')).text, /Short text/); assert.match(await act('scroll bottom'), /Row 199/, 'also after read, which leaves this frame out');
 });
 
 test('waiting finds text in a frame of another site', async () => {

@@ -118,6 +118,22 @@ test('a page cannot take the mask off for a picture', () => withSecret('correct-
   assert.match((await v.call('act', { steps: 'click "Check"' })).text, /disc/);
 }));
 
+// `allow-same-origin` leaves a sandboxed page its address, so the address alone does not show that anyone could have written it.
+test('a secret is not typed into a sandboxed page, which anyone could have written', () => withSecret('correct-horse-9', async v => {
+  const form = '<label>Password <input></label><button onclick="o.textContent=document.querySelector(\'input\').value.length+\' characters\'">Check</button><p id="o"></p>', html = { 'content-type': 'text/html' };
+  site.pages['/plain'] = form; const boxed = rights => (req, res) => res.writeHead(200, { ...html, 'content-security-policy': 'sandbox ' + rights }).end(form);
+  site.pages['/boxed'] = boxed('allow-scripts allow-forms'); site.pages['/boxed-origin'] = boxed('allow-scripts allow-same-origin'); site.pages['/around-boxed'] = '<h1>Mail</h1><iframe src="/boxed-origin" width="500" height="150"></iframe>'; site.pages['/widget'] = '<h1>Mail</h1><iframe sandbox="allow-scripts allow-same-origin" src="/plain" width="500" height="150"></iframe>';
+  site.pages['/mail'] = '<h1>Mail</h1><iframe sandbox="allow-scripts" src="/plain" width="500" height="150"></iframe>'; site.pages['/draft'] = `<h1>Mail</h1><iframe sandbox="allow-scripts" srcdoc="${form.replaceAll('"', '&quot;')}" width="500" height="150"></iframe>`;
+  for (const path of ['/boxed', '/mail', '/draft', '/boxed-origin', '/around-boxed', '/widget']) {
+    await v.call('open', { url: site.otherUrl + path }); const { text, failed } = await v.call('act', { steps: 'secret "Password" KEY' }); assert.equal(failed, true, path + text); assert.match(text, /sandboxed page/);
+    assert.match((await v.call('act', { steps: 'click "Check"' })).text, /\+ 0 characters/, path);
+  }
+  site.pages['/quiet'] = `<h1>Mail</h1><iframe sandbox="allow-same-origin" srcdoc="${form.replaceAll('"', '&quot;')}" width="500" height="150"></iframe>`; await v.call('open', { url: site.otherUrl + '/quiet' }); assert.match((await v.call('act', { steps: 'secret "Password" KEY' })).text, /sandboxed page/);
+  // The sign of a sandbox must not appear where a site only gives up an old browser feature.
+  site.pages['/strict'] = (req, res) => res.writeHead(200, { ...html, 'permissions-policy': 'document-domain=()', 'origin-agent-cluster': '?1', 'cross-origin-opener-policy': 'same-origin' }).end(form); site.pages['/framed'] = '<h1>Shop</h1><iframe src="/strict" width="500" height="150"></iframe>';
+  for (const path of ['/plain', '/strict', '/framed']) { await v.call('open', { url: site.otherUrl + path }); assert.match((await v.call('act', { steps: 'secret "Password" KEY\nclick "Check"' })).text, /15 characters/, path); }
+}));
+
 test('a download name does not carry a secret out', () => withSecret('pa:ss/w0rd?zz*91', async v => {
   site.pages['/save'] = '<form action="/file"><label>Token <input name="k"></label><button>Save</button></form>';
   site.pages['/file'] = (req, res) => res.writeHead(200, { 'content-disposition': `attachment; filename="${new URL(req.url, site.url).searchParams.get('k')}"` }).end('x');

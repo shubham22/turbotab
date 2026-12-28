@@ -1,10 +1,12 @@
 // A small web site whose pages each test writes itself, and a Chrome with a few extra flags.
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { startTurboTab } from '../bench/turbotab_client.mjs';
+import { startTurboTab, TURBOTAB } from '../bench/turbotab_client.mjs';
 
 export const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -27,10 +29,16 @@ export async function startScriptedSite() {
   return { pages, hits, port, url: `http://127.0.0.1:${port}`, otherUrl: `http://localhost:${port}`, close: () => { server.closeAllConnections(); server.close(); } };
 }
 
-/** Runs `body` with its own TurboTab and always stops it. */
+/** Runs a single command such as `turbotab look URL`, with `steps` as its input. */
+export const runSingleCommand = (args, steps = '') => new Promise(done => {
+  const child = spawn(TURBOTAB, args, { stdio: ['pipe', 'pipe', 'pipe'] }), said = { code: null, out: '', err: '' };
+  child.stdout.on('data', d => { said.out += d; }); child.stderr.on('data', d => { said.err += d; }); child.on('close', code => done({ ...said, code })); child.stdin.end(steps);
+});
+
+/** Runs `body` with its own TurboTab and always stops it. Returns once TurboTab is gone, also when `body` killed it. */
 export async function withTurboTab(args, env, body) {
-  const turbotab = startTurboTab(args, env);
-  try { return await body(turbotab); } finally { if (turbotab.child.exitCode === null && !turbotab.child.killed) await turbotab.stop(); }
+  const turbotab = startTurboTab(args, env), { child } = turbotab;
+  try { return await body(turbotab); } finally { if (child.exitCode === null && child.signalCode === null) await (child.killed ? new Promise(gone => child.on('exit', gone)) : turbotab.stop()); }
 }
 
 /** A program that starts the test browser with one more resolver rule or flag, for `TURBOTAB_BROWSER`. */
@@ -53,3 +61,20 @@ export function namesLookedUpInNetLog(text) {
 
 /** The part of an answer that TurboTab says in its own words, outside the fence around page text. */
 export const turboTabsOwnWords = text => text.replace(/<page (\w+)>[^]*<\/page \1>/, '');
+
+/** A page answer that offers `body` as a file called `name`. */
+export const attachment = (name, body, header = `filename="${name}"`) => (req, res) => res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-disposition': 'attachment; ' + header }).end(body);
+
+/** The names of the saved files that an answer lists. They always stand inside the fence around page text. */
+export const savedNames = text => { assert.doesNotMatch(turboTabsOwnWords(text), /saved file/); return [...text.matchAll(/^saved file "([^"]+)" \(\d+ bytes\)/gm)].map(m => m[1]); };
+
+/** A new folder of one test file with a TurboTab that saves files in it. TurboTab hides its own folder there while it runs. */
+export function startDownloads(prefix) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), prefix))), inbox = join(root, 'inbox'), turbotab = startTurboTab(['--allow-private', '127.0.0.1', '--downloads', inbox]); let folders = 0;
+  return {
+    root, inbox, turbotab, act: steps => turbotab.call('act', { steps }), newFolder: () => join(root, 'folder-' + ++folders), contentOf: name => readFileSync(join(inbox, name), 'utf8'),
+    async stop() { await turbotab.stop(); rmSync(root, { recursive: true, force: true }); },
+  };
+}
+export const wholeFiles = folder => readdirSync(folder).filter(name => !name.startsWith('.'));
+export const hiddenFolders = folder => readdirSync(folder).filter(name => name.startsWith('.'));

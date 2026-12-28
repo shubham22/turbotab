@@ -1,0 +1,136 @@
+/// The folders of this computer that TurboTab may use for files. Pages reach none of them until the command line
+/// names one with `--downloads` or `--uploads`.
+namespace turbotab
+
+/// A folder whose files may go to the pages of one site, from `--uploads DIR@HOST`.
+pub struct UploadFolder {
+    /// Absolute path without symbolic links.
+    pub path: str
+    /// One host, or `*.example.com` for every host under a name.
+    pub host: str
+}
+
+/// What the command line lets TurboTab do with files.
+pub struct FileFolders {
+    /// Absolute path of the folder for downloads. Empty means that every download is refused.
+    pub downloads: str = ""
+    /// Empty means that every upload is refused.
+    pub uploads: Vec<UploadFolder> = []
+}
+
+/// Finds the folders that the command line named and makes the one for downloads when it is missing. `uploads` holds
+/// values such as `DIR@HOST`, and `login_folder` is the saved login of this run or empty.
+pub fn FileFolders.prepare(downloads: str, uploads: Vec<str>, login_folder: str) -> FileFolders needs { std.sys.Env, std.sys.Fs } fails { BrowserError } {
+    let f = FileFolders { downloads: "", uploads: [] }
+    if !downloads.is_empty() {
+        f.downloads = absolute_folder_path(downloads)?
+    }
+    for value in uploads {
+        let Option.Some((folder, host)) = split_upload_option(value) else { fail file_folder_error("Write an upload folder as DIR@HOST") }
+        let path = absolute_folder_path(folder)?
+        check_is_folder(path)?
+        f.uploads.push(UploadFolder { path, host })
+    }
+    // A page could otherwise get back what another site sent, or read a login out of its folder.
+    let login = if login_folder.is_empty() { "" } else { absolute_folder_path(login_folder)? }
+    for upload in f.uploads {
+        check_folders_are_apart(upload.path, f.downloads)?
+        check_folders_are_apart(upload.path, login)?
+    }
+    check_folders_are_apart(f.downloads, login)?
+    if !downloads.is_empty() {
+        if !(std.sys.Fs.exists(f.downloads) ?? false) {
+            std.sys.Fs.create_dir_mode(f.downloads, 0o700) catch { e => fail file_folder_error("Could not make the folder $downloads for downloads. The system reported $e") }
+        }
+        check_is_folder(f.downloads)?
+    }
+    f
+}
+
+/// Splits `DIR@HOST` at its last `@`, because the name of a folder can hold one too. `.None` when a part is missing.
+pub fn split_upload_option(value: str) -> Option<(str, str)> {
+    let Option.Some(at) = (try value.rfind("@")).ok() else { return .None }
+    if at == 0 || at + 1 == value.len() { .None } else { .Some((value[0..at].clone(), value[at + 1..].clone())) }
+}
+
+/// The absolute path of a folder, without symbolic links. `~` and a leading `~/` mean the home folder, because a program
+/// that starts TurboTab does not replace them like a shell.
+priv fn absolute_folder_path(folder: str) -> str needs { std.sys.Env, std.sys.Fs } fails { BrowserError } {
+    let home = std.sys.home_dir() ?? "/"
+    let path = if folder == "~" { home } else if folder.starts_with("~/") { std.path.join(home, folder[2..].clone()) } else { folder.clone() }
+    std.sys.Fs.resolve(path) catch { _ => fail file_folder_error("There is no folder $folder") }
+}
+
+priv fn check_is_folder(path: str) needs { std.sys.Fs } fails { BrowserError } {
+    let Option.Some(found) = (try std.sys.Fs.stat(path)).ok() else { fail file_folder_error("There is no folder $path") }
+    if !(found.kind is .Dir) {
+        fail file_folder_error("$path is not a folder")
+    }
+}
+
+/// Fails when one folder is the other or lies in it. An empty path stands for no folder.
+priv fn check_folders_are_apart(one: str, other: str) needs { std.sys.Fs } fails { BrowserError } {
+    if one.is_empty() || other.is_empty() {
+        return
+    }
+    if is_folder_within(one, other) || is_folder_within(other, one) {
+        fail file_folder_error("The folders $one and $other must lie apart. Use separate folders for downloads, uploads and a saved login")
+    }
+}
+
+/// Whether `inner` is `outer` or lies in it. Folders that exist are compared by what they are, because a Mac takes `Files`
+/// and `files` for the same one.
+priv fn is_folder_within(inner: str, outer: str) -> bool needs { std.sys.Fs } {
+    if inner == outer || std.path.is_under_in(std.path.host_flavor(), inner, outer) {
+        return true
+    }
+    let Option.Some(wanted) = (try std.sys.Fs.stat(outer)).ok() else { return false }
+    let at = inner.clone()
+    while at != "/" && !at.is_empty() {
+        if (try std.sys.Fs.stat(at)).ok() is .Some(found) && found.inode == wanted.inode && found.dev == wanted.dev {
+            return true
+        }
+        at = (std.path.parent(at) ?? "").clone()
+    }
+    false
+}
+
+priv fn file_folder_error(message: str) -> BrowserError {
+    BrowserError { kind: .Refused, message: message.clone() }
+}
+
+test "an upload folder is split from its host at the last @" {
+    assert split_upload_option("/a@b/c@shop.example") == .Some(("/a@b/c", "shop.example"))
+    for bad in ["", "/a", "@shop.example", "/a@"] {
+        assert split_upload_option(bad) is .None
+    }
+}
+
+test "the folder for downloads is made, and the one for uploads must be there" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/me")
+        std.sys.Fs.make_dir_all("/home/me/out")?
+        std.sys.Fs.write("/home/me/file", b"x")?
+        let folders = FileFolders.prepare("~/in", ["~/out@shop.example"], "")?
+        assert folders.downloads == "/home/me/in" && std.sys.Fs.exists("/home/me/in")?
+        assert folders.uploads[0].path == "/home/me/out" && folders.uploads[0].host == "shop.example"
+        assert absolute_folder_path("~")? == "/home/me"
+        assert (try FileFolders.prepare("", ["/none@shop.example"], "")) is .Err(_)
+        assert (try FileFolders.prepare("/home/me/file", [], "")) is .Err(_)
+        assert (try FileFolders.prepare("/home/me/out/in", ["/home/me/out@shop.example"], "")) is .Err(_)
+        assert (try FileFolders.prepare("/home/me/login", [], "/home/me/login")) is .Err(_)
+        assert !(std.sys.Fs.exists("/home/me/out/in")?) && !(std.sys.Fs.exists("/home/me/login")?)
+    }
+}
+
+test "folders for different purposes lie apart" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a/in")?
+        for (one, other) in [("/a/in", "/a/out"), ("/a/in", "/a/input"), ("", "/a"), ("/a", "")] {
+            assert (try check_folders_are_apart(one, other)) is .Ok(_)
+        }
+        for (one, other) in [("/a", "/a"), ("/a/b/c", "/a"), ("/a", "/a/b/c"), ("/", "/a")] {
+            assert (try check_folders_are_apart(one, other)) is .Err(_)
+        }
+    }
+}

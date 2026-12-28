@@ -156,6 +156,28 @@ pub fn is_valid_host_pattern(pattern: str) -> bool {
     }) is .None
 }
 
+/// Whether a host pattern ends with a port. An IPv6 address has more than one colon, and a pattern for some ends with `*`.
+pub fn has_port(pattern: str) -> bool {
+    if pattern.starts_with("[") {
+        return pattern.contains("]:")
+    }
+    let parts = pattern.split(":")
+    parts.len() == 2 && (try parts[1].parse_u64()).ok() is .Some(_)
+}
+
+/// Whether a host pattern stays within one site, as a saved login and a file to upload need it. `*.com` and `*shop.example`
+/// would let other people's sites in.
+pub fn is_one_site_pattern(pattern: str) -> bool {
+    if !pattern.contains("*") {
+        return true
+    }
+    if !pattern.starts_with("*.") {
+        return false
+    }
+    let name: str = pattern[2..].clone()
+    !name.contains("*") && name.contains(".") && !name.starts_with(".") && !name.ends_with(".")
+}
+
 /// Whether every host that `narrow` matches is also matched by `wide`. Both may hold `*`.
 pub fn host_pattern_covers(wide: str, narrow: str) -> bool {
     // A `*` in `narrow` is an ordinary character here, which only a `*` in `wide` can match.
@@ -227,6 +249,24 @@ test "an IPv6 address may be allowed with or without brackets" {
         let policy = NetworkReachPolicy { only_hosts: [], private_hosts: [allowed.clone()] }
         assert policy.allows_host("[::1]") && policy.names_host("[::1]") && !policy.allows_host("[fd00::1]")
         assert policy.host_resolver_rules().ends_with(" , EXCLUDE ::1")
+    }
+}
+
+test "a pattern for one site is a host or the hosts under a name" {
+    for good in ["example.com", "*.example.com", "localhost", "127.0.0.1", "*.app.example.co.uk"] {
+        assert is_one_site_pattern(good)
+    }
+    for wide in ["*.com", "*example.com", "*.*.com", "app.*", "192.168.*", "*..com", "*.com."] {
+        assert !is_one_site_pattern(wide)
+    }
+}
+
+test "a port is told from an IPv6 address" {
+    for with_port in ["127.0.0.1:8080", "localhost:3000", "[::1]:80", "*.shop.example:443"] {
+        assert has_port(with_port)
+    }
+    for without in ["127.0.0.1", "::1", "[::1]", "fd12:*", "[fd12:*", "2001:db8::1", "shop.example"] {
+        assert !has_port(without)
     }
 }
 

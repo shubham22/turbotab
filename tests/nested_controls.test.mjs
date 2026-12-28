@@ -40,9 +40,9 @@ test('a drawn button is clicked through the transparent control that covers it',
   assert.match(await act('click ' + numberOf(text, 'clickable')), /\+ ADDED/); await open(DRAWN(`<input type="submit" onclick="L('ADDED')">`)); assert.match(await act('click "Add to cart"'), /\+ ADDED/);
 });
 
-test('a transparent control that is disabled or picks a file is refused with the reason', async () => {
+test('a transparent control that is disabled is refused with the reason, and one that picks a file says how', async () => {
   await open(DRAWN('<input type="submit" disabled>')); assert.match(await act('click "Add to cart"'), /is disabled/);
-  await open(DRAWN('<input type="file">', 'Upload')); assert.match(await act('click "Upload"'), /is a file picker/);
+  await open(DRAWN('<input type="file">', 'Upload')); assert.match(await act('click "Upload"'), /The page asked for a file and got none/);
 });
 
 test('an invisible control of another name that fills a card is never clicked instead of the card', async () => {

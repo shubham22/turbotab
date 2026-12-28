@@ -21,7 +21,7 @@ pub const PAGE_AGENT_SCRIPT: str = r##"(() => {
   const slotted = method(HTMLSlotElement, 'assignedNodes'), frameDoc = getter(HTMLIFrameElement, 'contentDocument');
   const viewOf = getter(Document, 'defaultView'), bodyOf = getter(Document, 'body'), rootEl = getter(Document, 'documentElement');
   const hitDoc = method(Document, 'elementFromPoint'), hitShadow = method(ShadowRoot, 'elementFromPoint');
-  const activeOf = getter(Document, 'activeElement'), titleOf = getter(Document, 'title'), scrollerOf = getter(Document, 'scrollingElement');
+  const activeOf = getter(Document, 'activeElement'), titleOf = getter(Document, 'title'), scrollerOf = getter(Document, 'scrollingElement'), mediaTypeOf = getter(Document, 'contentType');
   const docQuery = method(Document, 'querySelector'), docQueryAll = method(Document, 'querySelectorAll'), shadowQueryAll = method(DocumentFragment, 'querySelectorAll'), walkerOf = method(Document, 'createTreeWalker');
   const scrollTopOf = getter(Element, 'scrollTop'), scrollLeftOf = getter(Element, 'scrollLeft'), scrollHeightOf = getter(Element, 'scrollHeight'), scrollWidthOf = getter(Element, 'scrollWidth');
   const slotOf = getter(Element, 'assignedSlot');
@@ -38,6 +38,8 @@ pub const PAGE_AGENT_SCRIPT: str = r##"(() => {
   const tagOf = el => { const t = localName(el); return HTML_ONLY.has(t) && spaceOf(el) !== HTML_SPACE ? 'other-' + t : t; };
   // The element around another one as a person sees it. What a page puts into a component's slot lies inside the component.
   const upOf = n => typeOf(n) === 1 && slotOf(n) || parentOf(n) || n.host;
+  // Chrome puts its viewer for a PDF into a frame of its own, inside an empty document that stands for the file.
+  const isPdf = d => mediaTypeOf(d) === 'application/pdf', isPdfViewer = location.protocol === 'chrome-extension:';
 
   const ids = new WeakMap(), els = new Map(), labels = new Map();
   let nextRef = 0;
@@ -114,13 +116,14 @@ pub const PAGE_AGENT_SCRIPT: str = r##"(() => {
   };
 
   const editable = el => { const v = attr(el, 'contenteditable'); return v !== null && v.toLowerCase() !== 'false'; };
-  const isControl = (el, tag) => NATIVE.has(tag) || tag === 'a' && hasAttr(el, 'href') || hasAttr(el, 'onclick') || editable(el) || ROLES.has(attr(el, 'role'));
+  const isLink = (el, tag) => tag === 'a' && (hasAttr(el, 'href') || hasAttr(el, 'xlink:href'));
+  const isControl = (el, tag) => NATIVE.has(tag) || isLink(el, tag) || hasAttr(el, 'onclick') || editable(el) || ROLES.has(attr(el, 'role'));
   // A component can build its button from a native one, which is then the same control.
   const BUILT = /^(button|link|checkbox|radio|switch|tab|option|textbox|searchbox|combobox|spinbutton|slider)$/;
   const isPartOf = (inner, el) => BUILT.test(attr(el, 'role') || '') && !!shadowOf(el) && rootOf(inner) === shadowOf(el);
   const kindOf = (el, tag, cs, pointer) => {
     switch (tag) {
-      case 'a': if (hasAttr(el, 'href') || hasAttr(el, 'xlink:href')) return 'link'; break;
+      case 'a': if (isLink(el, tag)) return 'link'; break;
       case 'button': case 'summary': return 'button';
       case 'select': return 'select';
       case 'textarea': return 'textbox';
@@ -155,6 +158,8 @@ pub const PAGE_AGENT_SCRIPT: str = r##"(() => {
       const o = el.options, picked = [...el.selectedOptions].map(x => x.label).join(', ');
       s += ' =' + quote(picked, VALUE_MAX) + ' options: ' + [...o].slice(0, optionsShown).map(x => clean(x.label).trim().replace(/[|\]]/g, '/')).join('|');
       if (o.length > optionsShown) s += '|… ' + (o.length - optionsShown) + ' more. Use look with find';
+    } else if (kind === 'file') {
+      if (el.files?.length) s += ' =' + quote([...el.files].map(f => f.name).join(', '), VALUE_MAX);
     } else if (VALUED.has(kind)) {
       const type = tag === 'input' ? (attr(el, 'type') || '').toLowerCase() : '';
       const v = spilled ? '' : fieldText(el, tag) || words;
@@ -262,6 +267,7 @@ pub const PAGE_AGENT_SCRIPT: str = r##"(() => {
       const inline = display.startsWith('inline') || display === 'contents', cell = display === 'table-cell', plainInline = display === 'inline';
 
       if (tag === 'iframe') { if (sized && !unseen && !naming) readFrame(n, r, c); return; }
+      if ((tag === 'embed' || tag === 'object') && sized && !unseen && !naming) { flush(); slots.push([lines.length, n]); }
       const numbered = number && !naming;
       const behind = tag === 'label' && numbered && sized && !hidden ? inputBehind(n, around) : null;
       const kind = naming || hidden || !sized && display !== 'contents' ? '' : behind ? attr(behind, 'type').toLowerCase() : kindOf(n, tag, cs, pointer);
@@ -336,11 +342,11 @@ pub const PAGE_AGENT_SCRIPT: str = r##"(() => {
     const readFrame = (el, r, c) => {
       let d = null; try { d = frameDoc(el); } catch { }
       flush();
-      if (!d) { slots.push([lines.length, el]); return; }
+      if (!d || isPdf(d)) { slots.push([lines.length, el]); return; }
       const b = rootEl(d); if (!b) return;
-      const mark = lines.length;
+      const mark = lines.length, ownSlots = slots.length;
       read(b, { ...c, own: false, pointer: false, row: false, dy: c.dy + r.top + el.clientTop, up: viewOf(d).scrollY, side: viewOf(d).scrollX, pane: null, ground: null, bg: paperOf(d, frameBackdrop(document, c.bg)) }); flush();
-      if (lines.length > mark) lines.splice(mark, 0, FRAME + ' frame');
+      if (lines.length > mark) { lines.splice(mark, 0, FRAME + ' frame'); for (const s of slots.slice(ownSlots)) s[0]++; }
     };
     const readPage = root => {
       const h = innerHeight; if (near) { lo = -h; hi = 1.5 * h; }
@@ -397,12 +403,12 @@ pub const PAGE_AGENT_SCRIPT: str = r##"(() => {
     if (base > nextRef) nextRef = base;
     if (behind !== undefined) backdrop = behind;
     const root = rootEl(document);
-    if (!root) return { url: location.href, title: '', text: '', slots: [], ref: nextRef, up: 0, down: 0 };
+    if (!root) return { url: location.href, title: '', text: '', slots: [], programs: [], ref: nextRef, up: 0, down: 0 };
     optionsShown = all ? 500 : OPTIONS_MAX;
     const { lines, slots } = makeReader(!all, refFor).readPage(root);
     slotEls = slots.map(s => s[1]);
     const box = scrollerOf(document) || root, locked = isScrollLocked(document);
-    return { url: location.href, title: finishLine(clean(titleOf(document))), text: lines.join('\n'), slots: slots.map(s => s[0]), ref: nextRef,
+    return { url: location.href, title: finishLine(clean(titleOf(document))), text: lines.join('\n'), slots: slots.map(s => s[0]), programs: programLinks.splice(0), pdf: isPdf(document), ref: nextRef,
       up: locked ? 0 : +(scrollY / innerHeight).toFixed(1), down: locked ? 0 : +Math.max(0, (box.scrollHeight - innerHeight - scrollY) / innerHeight).toFixed(1) };
   };
   // Menus are made of short lines. A headline, a sentence or a long line belongs to the article.
@@ -410,16 +416,18 @@ pub const PAGE_AGENT_SCRIPT: str = r##"(() => {
   const pageArticle = () => {
     const articles = docQueryAll(document, 'article'), mains = docQueryAll(document, 'main,[role="main"]'), page = bodyOf(document) || rootEl(document);
     // `isEmpty` means that a person sees nothing in `root`. The lines can still hold a dialog that lies over the page.
-    const reading = (root, skipMenus) => root ? makeReader(false, null, skipMenus).readPage(root) : { lines: [], isEmpty: true };
-    let root = mains[0] || articles.length === 1 && articles[0] || page, { lines, isEmpty } = reading(root, false);
-    if (isEmpty) ({ lines } = reading(root = page, false));
+    const reading = (root, skipMenus) => root ? makeReader(false, null, skipMenus).readPage(root) : { lines: [], slots: [], isEmpty: true };
+    let root = mains[0] || articles.length === 1 && articles[0] || page, { lines, slots, isEmpty } = reading(root, false);
+    if (isEmpty) ({ lines, slots } = reading(root = page, false));
     // Some sites put a second main inside the first, which then also holds their menus. A shorter reading counts only when it keeps the whole article.
     for (const part of [mains[1], root]) {
       if (!part || !inside(root, part)) continue;
       const found = reading(part, true), kept = new Set(found.lines);
-      if (!found.isEmpty && lines.every(l => kept.has(l) || !isArticleLine(l))) { lines = found.lines; break; }
+      if (!found.isEmpty && lines.every(l => kept.has(l) || !isArticleLine(l))) { ({ lines, slots } = found); break; }
     }
-    return { url: location.href, title: finishLine(clean(titleOf(document))), text: lines.join('\n') };
+    // The other frames of the last page reading stay known, because a scroll step looks for them.
+    slotEls = [...new Set([...slots.map(s => s[1]), ...slotEls])];
+    return { url: location.href, title: finishLine(clean(titleOf(document))), text: lines.join('\n'), slots: slots.map(s => s[0]), pdf: isPdf(document), ref: nextRef, up: 0, down: 0 };
   };
 
   // An element with `display: contents` has no box of its own, only its content has.
@@ -434,20 +442,39 @@ pub const PAGE_AGENT_SCRIPT: str = r##"(() => {
     }).readPage(rootEl(document));
     return hits;
   };
+  // Whether a person can see a document of this window, which can lie in same-origin frames.
+  const isFrameShown = d => { for (let w = viewOf(d); w !== window; w = w.parent) if (!isShown(w.frameElement)) return false; return true; };
   // Visible text or pictures outside any control, for menus that open on hover and elements with only a script listener.
+  // The same-origin frames count only when the document around them has no such text.
   const findByText = want => {
-    const key = plain(want), hits = [], walk = walkerOf(document, rootEl(document), 4);
-    const add = (el, s) => { if (plain(s) === key && rectsOf(el).length && getComputedStyle(el).visibility === 'visible') hits.push(el); };
-    while (walk.nextNode()) add(parentOf(walk.currentNode), valueOf(walk.currentNode));
-    for (const i of docQueryAll(document, 'img[alt]')) add(i, attr(i, 'alt'));
-    return hits;
+    const textIn = (d, key) => {
+      const hits = [], root = rootEl(d); if (!root) return hits;
+      const walk = walkerOf(d, root, 4), add = (el, s) => { if (plain(s) === key && rectsOf(el).length && getComputedStyle(el).visibility === 'visible') hits.push(el); };
+      while (walk.nextNode()) add(parentOf(walk.currentNode), valueOf(walk.currentNode));
+      for (const i of docQueryAll(d, 'img[alt]')) add(i, attr(i, 'alt'));
+      return hits;
+    };
+    // `7 | Rope coil` means the 7 next to Rope coil, as in the row of a table. The box around both is smaller for that 7 than for any
+    // other. A 7 in one row and Rope coil in another do not stand beside each other, even when the page has no other 7.
+    const isRow = n => typeOf(n) === 1 && (/^(tr|li)$/.test(tagOf(n)) || /^(row|listitem)$/.test(attr(n, 'role')));
+    const textBeside = d => {
+      const [hits, ...others] = want.split('|').map(s => textIn(d, plain(s))), boxes = new Map(); if (!others.length) return [];
+      for (const h of hits) {
+        let p = h, left = false; while (p && !others.every(o => o.some(n => n !== h && inside(p, n)))) { left ||= isRow(p); p = upOf(p); }
+        while (left && p && !isRow(p)) p = upOf(p);
+        if (p) boxes.set(h, p);
+      }
+      return hits.filter(h => boxes.has(h) && ![...boxes.values()].some(b => b !== boxes.get(h) && inside(boxes.get(h), b)));
+    };
+    const find = d => { const hits = textIn(d, plain(want)); return hits.length ? hits : textBeside(d); };
+    const own = find(document); return own.length ? own : documentsIn(document).slice(1).filter(isFrameShown).flatMap(find);
   };
   // A link around a button of the same name leaves the button, which is what a person would press.
   const innermost = hits => hits.length > 1 ? hits.filter(h => !hits.some(o => o !== h && inside(h, o))) : hits;
   const matchesOf = (name, anyText) => { const hits = innermost(findByLabel(name.trim(), false)); return !hits.length && anyText ? findByText(name.trim()) : hits; };
   // The frame around a same-origin frame already counts its controls.
   const readByParent = () => { try { return !!frameElement; } catch { return false; } };
-  const countMatches = (name, anyText) => ({ count: readByParent() ? 0 : matchesOf(name, anyText).length });
+  const countMatches = (name, anyText) => ({ count: readByParent() || isPdfViewer ? 0 : matchesOf(name, anyText).length });
   // Cards link their picture and their headline to the same address, so either one will do. Two links with words may still do different things.
   const hasWords = el => /\S/.test(el.textContent);
   const leadToOnePlace = hits => { const to = hits.length > 1 && tagOf(hits[0]) === 'a' && attr(hits[0], 'href'); return !!to && hits.filter(hasWords).length === 1 && !/^(#|javascript:)/i.test(to) && hits.every(h => tagOf(h) === 'a' && attr(h, 'href') === to && attr(h, 'onclick') === attr(hits[0], 'onclick') && docOf(h) === docOf(hits[0])); };
@@ -485,7 +512,7 @@ pub const PAGE_AGENT_SCRIPT: str = r##"(() => {
       if (hits.length > 1) hits = withoutCovered(hits);
       if (hits.length === 1 || leadToOnePlace(hits)) { hits.sort((a, b) => hasWords(b) - hasWords(a)); return { el: hits.find(isInReach) || hits[0] }; }
       if (!hits.length) return { error: 'matches no control on this page', words: closestControls(target) };
-      return { error: 'matches ' + hits.length + ' places. Use a number' };
+      return { error: 'matches ' + hits.length + ' places. ' + (anyText && !findByLabel(target.trim(), false).length ? 'Add a text that stands beside it, as in "7 | Rope coil"' : 'Use a number') };
     }
     const w = els.get(target), el = w && w.deref();
     if (el && connected(el)) return { el };
@@ -498,7 +525,7 @@ pub const PAGE_AGENT_SCRIPT: str = r##"(() => {
   // This document and the same-origin frames in it, whose timers a step can start as well.
   const documentsIn = (d, out = []) => { const w = viewOf(d); out.push(d); for (let i = 0; w && i < w.length && out.length < 20; i++) { let inner = null; try { inner = w[i].document; } catch { } if (inner) documentsIn(inner, out); } return out; };
   const arm = on => {
-    pending.clear();
+    pending.clear(); if (on) fileClicks.length = 0;
     for (const d of documentsIn(document)) { if (on) { listen(d, channel + 'n', onTimers, true); watcher.observe(d, WATCHED); } send(d, new CustomEvent(channel + 'a', { detail: on ? 1 : 0 })); }
   };
   const blockerName = el => { const d = el.closest(DIALOG); return tagOf(d || el) + ' ' + quote((d || el).getAttribute('aria-label') || makeReader(false, null).wordsOf(d || el), 60); };
@@ -529,7 +556,7 @@ pub const PAGE_AGENT_SCRIPT: str = r##"(() => {
     for (let i = 0; i < 100 && texts.length < 6 && walk.nextNode(); i++) { const t = walk.currentNode; if (/\S/.test(valueOf(t)) && !controlInside(el, control, parentOf(t))) texts.push(t); }
     return texts;
   };
-  const whyNotClickable = control => control.disabled === true || control.matches(':disabled') || attr(control, 'aria-disabled') === 'true' ? 'is disabled' : tagOf(control) === 'input' && attr(control, 'type') === 'file' ? 'is a file picker, which TurboTab does not support yet' : '';
+  const whyNotClickable = control => control.disabled === true || control.matches(':disabled') || attr(control, 'aria-disabled') === 'true' ? 'is disabled' : '';
   // Whether all words of `name` stand next to each other in the text that `el` visibly draws.
   const drawsWords = (el, control, name) => {
     const words = s => ' ' + (plain(s).match(/[\p{L}\p{N}]+/gu) || []).join(' ') + ' ';
@@ -541,36 +568,44 @@ pub const PAGE_AGENT_SCRIPT: str = r##"(() => {
     const name = [ariaLabelOf(inner), attr(inner, 'value'), attr(inner, 'alt'), inner.labels?.[0]?.textContent, attr(inner, 'title')].find(s => s && s.trim());
     return !name || drawsWords(el, control, name);
   };
-  const locate = (target, anyText) => {
+  // Sets the place of the next click, `x` and `y` in the window `w` and `px` and `py` in this one.
+  const aimAt = (w, x, y, px, py) => {
+    goal = [x, y, w]; watchWindow(w); arm(true); touched = pointed = false; aimed = true;
+    return { x: +px.toFixed(1), y: +py.toFixed(1), across: innerWidth, down: innerHeight, framed: w !== window };
+  };
+  // A click on a file field chooses no file, and the steps after it would then send a form without one.
+  const isFileField = el => tagOf(el) === 'input' && inputType(el, 'input') === 'file', FILE_FIELD = 'is a file picker. Use the upload step';
+  // `block` says where in the window a control goes that has to be scrolled into view, and `moved` in the reply that this happened.
+  const locate = (target, anyText, block = 'center', forUpload = false) => {
     const f = resolve(target, anyText); if (f.error) return f;
     const el = f.el, control = tagOf(el) === 'label' && labelledBy(el) || el;
-    const problem = whyNotClickable(control); if (problem) return { error: problem };
+    const problem = whyNotClickable(control) || !forUpload && isFileField(control) && FILE_FIELD; if (problem) return { error: problem };
     const w = viewOf(docOf(el)), box = () => { let best = null; for (const r of boxesOf(el)) if (r.width > 0 && r.height > 0 && (!best || r.width * r.height > best.width * best.height)) best = r; return best; };
     let r = box(); if (!r) return { error: 'has no visible area' };
     const off = r => {
       const cx = r.left + r.width / 2, cy = r.top + r.height / 2, [x, y] = toWindow(el, cx, cy);
       return cx < 0 || cy < 0 || cx > w.innerWidth || cy > w.innerHeight || x < 0 || y < 0 || x > innerWidth || y > innerHeight;
     };
-    const aim = (x, y) => {
-      const [px, py] = toWindow(el, x, y); goal = [x, y, w]; watchPointer(w); arm(true); touched = pointed = false; aimed = true;
-      return { x: +px.toFixed(1), y: +py.toFixed(1), across: innerWidth, down: innerHeight, framed: w !== window };
-    };
+    let moved = false; const bringIntoView = (n, block) => { moved = true; scrollTo(n, { block, inline: block, behavior: 'instant' }); };
+    const aim = (x, y) => ({ ...aimAt(w, x, y, ...toWindow(el, x, y)), moved });
     let hit = null, cover = null, inner = null, transparent = null;
     const attempt = (x, y) => {
       const h = hitAt(docOf(el), x, y); if (!h) return null;
       hit = h; if (cover = coverOfFrame(el, x, y)) return null;
+      // Many upload buttons are drawn text under a transparent file field.
+      if (forUpload && isFileField(h)) return aim(x, y);
       if (!inside(el, h)) { const label = h.closest('label'); return label?.control === el && !controlInside(label, el, h) ? aim(x, y) : null; }
       const other = controlInside(el, control, h); if (!other || other === transparent) return aim(x, y);
       inner = other; return null;
     };
     for (let pass = 0; pass < 2; pass++) {
-      if (pass || off(r)) { scrollTo(el, { block: 'center', inline: 'center', behavior: 'instant' }); r = box(); if (!r) return { error: 'has no visible area' }; }
+      if (pass || off(r)) { bringIntoView(el, pass ? 'center' : block); r = box(); if (!r) return { error: 'has no visible area' }; }
       for (const [fx, fy] of [[.5, .5], [.2, .5], [.8, .5], [.5, .2], [.5, .8], [.05, .5]]) { const spot = attempt(r.left + r.width * fx, r.top + r.height * fy); if (spot) return spot; }
     }
     if (inner) {
       for (const text of ownTexts(el, control)) {
         const range = docOf(el).createRange(); range.selectNodeContents(text); let t = range.getBoundingClientRect(); if (!t.width || !t.height) continue;
-        if (off(t)) { scrollTo(parentOf(text), { block: 'center', inline: 'center', behavior: 'instant' }); t = range.getBoundingClientRect(); }
+        if (off(t)) { bringIntoView(parentOf(text), 'center'); t = range.getBoundingClientRect(); }
         const spot = attempt(t.left + t.width / 2, t.top + t.height / 2); if (spot) return spot;
       }
       r = box(); for (const [x, y] of r ? [[r.left + 3, r.top + r.height / 2], [r.right - 3, r.top + r.height / 2], [r.left + r.width / 2, r.top + 3], [r.left + r.width / 2, r.bottom - 3]] : []) { const spot = attempt(x, y); if (spot) return spot; }
@@ -581,15 +616,52 @@ pub const PAGE_AGENT_SCRIPT: str = r##"(() => {
       return { error: 'is covered by a control inside it. Use that control instead', words: finishLine('covered by ' + blockerName(inner)) };
     }
     if (cover) return coveredBy(cover, el);
+    if (hit && isFileField(hit)) return { error: FILE_FIELD };
     if (hit && inside(hit, el)) return { error: 'cannot be clicked. Its container cuts it off or it ignores the pointer' };
     return hit ? coveredBy(hit, el) : { error: 'is outside the visible page' };
+  };
+  // Moves the page as little as possible, because both ends of a drag have to stay on the screen.
+  const locateNearby = (target, anyText) => locate(target, anyText, 'nearest');
+  const locatePicker = (target, anyText) => locate(target, anyText, 'center', true);
+  // A place that a model read off a picture is right only while the drawing stays where it was. The page, a box or a frame can scroll it
+  // away, and another drawing may then stand there. A chart that draws itself anew leaves the page and comes back at the same place.
+  let pictured = null;
+  const drawingsIn = (root, out = []) => { for (const el of (typeOf(root) === 9 ? docQueryAll : shadowQueryAll)(root, '*')) { if (/^(canvas|svg)$/.test(tagOf(el))) out.push(el); const s = shadowOf(el); if (s) drawingsIn(s, out); } return out; };
+  const cornersOf = el => { const r = rectOf(el); return [...toWindow(el, r.left, r.top), ...toWindow(el, r.right, r.bottom)]; };
+  const scrolledBy = el => { let sum = 0; for (let n = el; n; n = upOf(n)) if (typeOf(n) === 1) sum += scrollTopOf(n) + scrollLeftOf(n); return sum; };
+  const isWherePictured = el => {
+    const now = [...cornersOf(el), scrolledBy(el)], isNear = (then, parts) => then.slice(0, parts).every((v, i) => Math.abs(v - now[i]) < 2), same = pictured.find(p => p.el === el);
+    return same ? isNear(same.at, 4) : pictured.some(p => !p.el.isConnected && isNear(p.at, 5));
+  };
+  // A dense screen draws several pixels for each one of the page, and `clip` makes a picture without them.
+  const notePicture = () => { pictured = documentsIn(document).flatMap(d => drawingsIn(d)).map(el => ({ el, at: [...cornersOf(el), scrolledBy(el)] })); return devicePixelRatio === 1 ? {} : { clip: { x: scrollX, y: scrollY, width: innerWidth, height: innerHeight, scale: 1 / devicePixelRatio } }; };
+  // Finds a place on a canvas or a drawing. Everything else has a number or a name, which says what a click will do.
+  const locatePlace = (x, y) => {
+    if (!pictured) return { error: 'cannot be clicked without a picture of this page. Take one with shot first' };
+    let doc = document, px = x, py = y, e = hitAt(doc, px, py);
+    for (let d; e && tagOf(e) === 'iframe'; e = hitAt(doc = d, px, py)) {
+      if (!(d = frameDoc(e))) return { error: 'is in a frame of another site. TurboTab clicks there only by number or name' };
+      const c = frameContent(e), w = viewOf(d); px = (px - c.x) * w.innerWidth / c.width; py = (py - c.y) * w.innerHeight / c.height;
+    }
+    if (!e) return { error: 'is outside the page' };
+    if (EMBEDDED.has(tagOf(e))) return { error: 'is on embedded content. TurboTab clicks there only by number or name' };
+    let drawing = e; while (drawing && !(typeOf(drawing) === 1 && /^(canvas|svg)$/.test(tagOf(drawing)))) drawing = upOf(drawing);
+    drawing ||= [...rootOf(e).elementsFromPoint(px, py), ...doc.elementsFromPoint(px, py)].find(n => tagOf(n) === 'canvas');
+    // A box around a canvas may listen for clicks, but a button or a link means the same wherever it is hit.
+    const isAround = p => p === drawing || !!drawing && tagOf(drawing) === 'canvas' && inside(p, drawing) && !NATIVE.has(tagOf(p)) && tagOf(p) !== 'a' && !ROLES.has(attr(p, 'role'));
+    const controlOf = n => typeOf(n) !== 1 ? null : tagOf(n) === 'label' && labelledBy(n) || (isControl(n, tagOf(n)) && !isAround(n) ? n : null);
+    let control = null; for (let n = e; n && !control; n = upOf(n)) control = controlOf(n);
+    if (control) return { error: 'is on a control. Use its number or its name', words: 'there is ' + (labels.has(ids.get(control)) ? numberedControl(ids.get(control)) : finishLine(blockerName(control))) };
+    if (!drawing) return { error: 'is not on a canvas or a drawing. Use the number or the name of what you want to click', words: /^(html|body)$/.test(tagOf(e)) ? '' : finishLine('there is ' + blockerName(e)) };
+    if (!isWherePictured(drawing)) return { error: 'is out of date, because the page has changed since the last shot. Take a new one' };
+    return aimAt(viewOf(doc), px, py, x, y);
   };
 
   const inputType = (el, tag) => tag === 'input' ? (attr(el, 'type') || 'text').toLowerCase() : '';
   const whyNotTypable = (el, tag) => {
     const type = inputType(el, tag);
     if (tag === 'select') return 'is a select. Use the select step';
-    if (type === 'file') return 'is a file picker, which TurboTab does not support yet';
+    if (type === 'file') return FILE_FIELD;
     if (/^(checkbox|radio|submit|button|reset|image)$/.test(type)) return 'is a ' + type + '. Use the click step';
     if (tag === 'button' || tag === 'summary' || tag === 'a' && !editable(el)) return 'is a ' + (tag === 'a' ? 'link' : 'button') + '. Use the click step';
     return el.disabled === true || el.readOnly === true ? 'cannot be edited' : '';
@@ -611,8 +683,15 @@ pub const PAGE_AGENT_SCRIPT: str = r##"(() => {
     const picker = type === 'date' || type === 'time' || type === 'datetime-local' || type === 'month' || type === 'week' || type === 'color' || type === 'range';
     return { mode: picker ? 'value' : tag === 'textarea' || editable(now) ? 'lines' : 'keys' };
   };
-  const originOf = el => viewOf(docOf(el)).location.origin;
-  const fieldOrigin = target => { const f = resolve(target, false, isTypable); return f.error ? f : { origin: originOf(f.el) }; };
+  // Sites put what other people wrote into a sandbox, so a document in one counts as no site at all, also when it may keep the origin
+  // of its site. Chrome refuses to widen the domain of such a document before it even looks at the new domain, which its message then lacks.
+  const NO_DOMAIN = 'turbotab.invalid';
+  const isSandboxed = d => { try { Object.getOwnPropertyDescriptor(Document.prototype, 'domain').set.call(d, NO_DOMAIN); } catch (e) { return !e.message.includes(NO_DOMAIN); } return true; };
+  const originOf = el => isSandboxed(docOf(el)) ? 'null' : viewOf(docOf(el)).origin;
+  const IN_SANDBOX = 'is in a sandboxed page, which counts as no site at all, so it gets no secrets and no files';
+  const fieldOrigin = target => { const f = resolve(target, false, isTypable); if (f.error) return f; const origin = originOf(f.el); return origin === 'null' ? { error: IN_SANDBOX } : { origin }; };
+  // What TurboTab has to know about a file field before it gives it a file.
+  const fileField = el => originOf(el) === 'null' ? { error: IN_SANDBOX } : { origin: originOf(el), multiple: el.multiple, folder: el.webkitdirectory };
   // Key presses go to whatever has the focus, and a page can move it. A secret is set on the checked field itself.
   const fillSecret = (target, value, origin) => {
     const f = resolve(target, false, isTypable); if (f.error) return f;
@@ -653,6 +732,8 @@ pub const PAGE_AGENT_SCRIPT: str = r##"(() => {
   const scrollPage = (where, target) => {
     arm(true); touched = false;
     if (target !== null) { const f = resolve(target); if (f.error) return f; scrollTo(f.el, { block: 'center', behavior: 'instant' }); return {}; }
+    // Only Chrome's viewer can scroll a PDF, so TurboTab turns the mouse wheel over it.
+    if (isPdf(document)) return { wheel: { up: -0.85, down: 0.85, top: -1e4, bottom: 1e4 }[where] * innerHeight, x: innerWidth * 0.6, y: innerHeight / 2 };
     // The document in the middle of the window, which can be a frame that fills it.
     let doc = document, e = hitAt(doc, innerWidth / 2, innerHeight / 2), alien = false;
     for (let d; e && tagOf(e) === 'iframe'; doc = d, e = hitAt(d, viewOf(d).innerWidth / 2, viewOf(d).innerHeight / 2)) { d = null; try { d = frameDoc(e); } catch { } if (!d) { alien = true; break; } }
@@ -692,11 +773,22 @@ pub const PAGE_AGENT_SCRIPT: str = r##"(() => {
   const onTimers = e => { pending.set(e.currentTarget, e.detail); };
   listen(document, channel + 'n', onTimers, true);
   const onPress = e => { if (e.isTrusted && e.currentTarget === goal[2]) touched = true; }, onMove = e => { if (e.isTrusted && e.currentTarget === goal[2] && Math.abs(e.clientX - goal[0]) < 3 && Math.abs(e.clientY - goal[1]) < 3) pointed = true; };
+  // A link with a `download` attribute asks for its file outside of the page, so only its click tells that one is on its
+  // way. The page can still call a click off, so the clicks are kept until `settle` counts them. A link to `javascript:` or
+  // `mailto:` brings no file.
+  const isFileLink = n => typeOf(n) === 1 && tagOf(n) === 'a' && hasAttr(n, 'download') && /^(https?|blob|data):$/.test(n.protocol);
+  const fileClicks = [], onClick = e => { const first = e.composedPath()[0]; for (let n = first === e.currentTarget ? null : first; n && fileClicks.length < 100; n = upOf(n)) if (isFileLink(n)) { fileClicks.push(e); break; } };
+  // A link such as `mailto:` or `zoommtg:` leads to another program. To follow it would start that program or bring up a
+  // question that nobody sees, which keeps every later click from the page. So the page stays, and the model hears of the link.
+  // TurboTab asks no frame that its parent page reads, so such a frame hands its link up.
+  const programLinks = [], noteProgramLink = to => { if (readByParent()) send(parent.document, new CustomEvent(channel + 'l', { detail: to })); else if (programLinks.length < 3 && !programLinks.includes(to)) programLinks.push(to); };
+  const onLeave = e => { const to = e.destination.url; if (/^(https?|about|blob|data|javascript|chrome[a-z-]*):/.test(to)) return; e.preventDefault(); noteProgramLink(to); };
+  listen(document, channel + 'l', e => noteProgramLink(e.detail), true);
   // Chrome replays the pointer's old position on a new page, so only a move to `goal` counts. A layer over a frame is
   // felt by the window around it, so the window has to match too.
   // Listening twice with the same function is harmless, and `document.open()` removes listeners without a sign.
-  const watchPointer = w => { listen(w, 'mousedown', onPress, true); listen(w, 'mousemove', onMove, true); };
-  watchPointer(window);
+  const watchWindow = w => { listen(w, 'mousedown', onPress, true); listen(w, 'mousemove', onMove, true); listen(w, 'click', onClick, true); listen(w.navigation, 'navigate', onLeave, true); };
+  watchWindow(window);
   const lane = new MessageChannel(), queue = [];
   lane.port1.onmessage = () => queue.shift()();
   const turn = () => new Promise(r => { queue.push(r); lane.port2.postMessage(0); });
@@ -705,6 +797,7 @@ pub const PAGE_AGENT_SCRIPT: str = r##"(() => {
   // The content of an opened `details` can slide or fade in, which scripts cannot see. TurboTab speeds animations up, so it takes a few frames.
   const isUnfolding = n => { const cs = detailsBoxStyle(n); return hasAttr(n, 'open') && (cs.contentVisibility === 'hidden' || +cs.opacity < 1 || cs.overflowY !== 'visible' && parseFloat(cs.height) < 5); };
   const detailsUnfolded = async () => { for (const start = performance.now(); performance.now() - start < 100 && [...opened].some(isUnfolding);) await frame(); opened.clear(); };
+  const hasTimers = async () => { await turn(); await turn(); return isPending(); };
   // `patient` waits one more frame when nothing changed, for observers that only run on a frame.
   const settle = async (cap, base, view, patient) => {
     const start = performance.now(), first = changes;
@@ -719,8 +812,8 @@ pub const PAGE_AGENT_SCRIPT: str = r##"(() => {
     const missed = aimed && !touched;
     arm(false); aimed = false;
     if (opened.size) await detailsUnfolded();
-    const seen = view ? pageRead(base, false) : null;
-    return { why, missed, blank: !!seen && !seen.text.trim() && !seen.slots.length, young: performance.now() < 3000, view: seen };
+    const programs = programLinks.splice(0), seen = view ? pageRead(base, false) : null;
+    return { why, missed, files: fileClicks.splice(0).filter(e => !e.defaultPrevented).length, programs, blank: !!seen && !seen.text.trim() && !seen.slots.length, young: performance.now() < 3000, view: seen };
   };
   // `whole` returns the page text with a match, so TurboTab can check that the match is not inside a secret.
   const waitText = async (text, cap, whole) => {
@@ -739,16 +832,82 @@ pub const PAGE_AGENT_SCRIPT: str = r##"(() => {
   const armKeys = () => { arm(true); return {}; };
   const scrollToControl = target => scrollPage('', target);
   const slotBox = el => ({ slot: slotEls.indexOf(el), behind: frameBackdrop(docOf(el), enterBox(el, 'iframe', rectOf(el), getComputedStyle(el), surroundingsOf(el)).bg), centre: hitAt(document, innerWidth / 2, innerHeight / 2) === el });
-  // Turns a point in a cross-origin frame into one in this window, and scrolls until it is on screen and uncovered.
-  const framePoint = (el, x, y, across, down) => {
+  // Turns a point in a cross-origin frame into one in this window, and scrolls until it is on screen and uncovered. `stay` neither
+  // scrolls nor gives out a point while something outside of the frame has the focus, because a press would take it away. Only a
+  // PDF and a frame that got the focus from an earlier point can lose it.
+  const pressedFrames = new WeakSet();
+  const framePoint = (el, x, y, across, down, stay) => {
     const at = () => outOfFrame(el, x, y, across, down), off = p => p[0] < 0 || p[1] < 0 || p[0] > innerWidth || p[1] > innerHeight;
-    const cover = p => { const top = hitAt(docOf(el), p[0], p[1]); return top && top !== el ? top : coverOfFrame(el, p[0], p[1]); };
-    let p = at(), placed = toWindow(el, ...p);
-    if (off(placed) || cover(p)) { scrollTo(el, { block: 'center', inline: 'center', behavior: 'instant' }); p = at(); placed = toWindow(el, ...p); }
+    // Chrome keeps the frame of its PDF viewer in a closed shadow root and finds only the element that holds this root. In any other
+    // document this element belongs to the page, which can lay it over the frame.
+    const holder = isPdf(docOf(el)) ? rootOf(el).host : null, cover = p => { const top = hitAt(docOf(el), p[0], p[1]); return top && top !== el && top !== holder ? top : coverOfFrame(el, p[0], p[1]); };
+    let p = at(), placed = toWindow(el, ...p); const moved = off(placed) || !!cover(p);
+    const focus = stay && deepActive(), own = [el, holder, viewOf(docOf(el))?.frameElement];
+    const isFree = !focus || tagOf(focus) === 'body' || isPdf(docOf(focus)) || own.includes(focus) || pressedFrames.has(focus);
+    if (moved && stay || !isFree) return { error: 'is not free to press' };
+    if (moved) { scrollTo(el, { block: 'center', inline: 'center', behavior: 'instant' }); p = at(); placed = toWindow(el, ...p); }
     if (off(placed) || cover(p)) { scrollBy({ left: placed[0] - innerWidth / 2, top: placed[1] - innerHeight / 2, behavior: 'instant' }); p = at(); placed = toWindow(el, ...p); }
     const top = cover(p); if (top) return coveredBy(top);
-    return { x: +placed[0].toFixed(1), y: +placed[1].toFixed(1), across: innerWidth, down: innerHeight };
+    if (stay) for (const f of own) if (f) pressedFrames.add(f);
+    return { x: +placed[0].toFixed(1), y: +placed[1].toFixed(1), across: innerWidth, down: innerHeight, moved };
   };
-  const frameShown = el => ({ shown: isShown(el) });
-  globalThis.turbotab = { pageRead, pageArticle, locate, pointerArrived, focusField, fieldOrigin, fillSecret, setValue, scrollPage, settle, waitText, countMatches, slotBox, framePoint, frameShown, armKeys, setFocusedValue, scrollTo: scrollToControl };
+  const frameShown = el => ({ shown: isShown(el) && isFrameShown(docOf(el)) });
+  // Whether a person sees nothing here, as in a tab that a page opened for a file.
+  const isBlank = () => { const { lines, slots } = makeReader(false, null).readPage(rootEl(document)); return !lines.join('').trim() && !slots.length; };
+
+  // The text of a PDF comes from Chrome's viewer, which answers messages to its window. Other windows can send the same
+  // messages, so only those from this window count.
+  const PDF_TEXT_MAX = 4e6, PDF_START = 2000, PDF_TEXT_WAIT = 8000;
+  let pdfState = '', pdfText = null, tellPdfText = null, isPdfMarked = false;
+  if (isPdfViewer) listen(window, 'message', e => {
+    if (e.source !== window || e.origin !== location.origin || !e.data) return;
+    const { type, load_state, selectedText } = e.data;
+    if (type === 'documentLoaded') pdfState = load_state; else if (type === 'passwordPrompted') pdfState = 'locked'; else if (type === 'getSelectedTextReply' && tellPdfText) tellPdfText(String(selectedText));
+  });
+  const askPdfViewer = type => postMessage({ type }, location.origin);
+  // `whole` returns all of the text for a PDF inside a page too, and not only its start. Null means that this is not the
+  // viewer, and an empty text that the file is not there after `wait` ms. `unread` means that the PDF goes on after what TurboTab reads.
+  const readPdf = async (whole, wait) => {
+    if (!isPdfViewer) return null;
+    // Messages from before the viewer listens are lost. It says only once that it needs a password, maybe before anybody asks.
+    for (const start = performance.now(); !pdfState; await pause(20)) {
+      if (inPdfViewer('viewer-password-dialog')) { pdfState = 'locked'; break; }
+      if (performance.now() - start > wait) return { text: '' };
+      askPdfViewer('initialize');
+    }
+    if (pdfState === 'locked') return { text: '(This PDF needs a password, so TurboTab cannot read it)' };
+    if (pdfState !== 'success') return { text: '(Chrome could not open this PDF)' };
+    if (pdfText === null) { isPdfMarked = true; pdfText = await Promise.race([new Promise(r => { tellPdfText = r; askPdfViewer('selectAll'); askPdfViewer('getSelectedText'); }), pause(PDF_TEXT_WAIT).then(() => null)]); }
+    if (pdfText === null) return { text: '(TurboTab could not get the text of this PDF)' };
+    if (!pdfText.trim()) return { text: '(This PDF has no text, only pictures. Use shot and scroll to see it)' };
+    const max = whole || parent === top ? PDF_TEXT_MAX : PDF_START, start = pdfText.slice(0, max), isCut = start.length < pdfText.length;
+    // A cut text ends with its last whole line.
+    const shown = isCut && start.lastIndexOf('\n') > 0 ? start.slice(0, start.lastIndexOf('\n')) : start;
+    const lines = shown.split(/[\r\n\f]+/).map(l => finishLine(clean(l).trim())).filter(Boolean);
+    if (isCut) lines.push('(' + (pdfText.length - shown.length) + (max === PDF_START ? ' more characters. Use look with find or all)' : ' more characters)'));
+    return { text: lines.join('\n'), unread: isCut && max !== PDF_START };
+  };
+  const inPdfViewer = (...path) => path.reduce((at, part) => at && (at.shadowRoot || at).querySelector(part), docQuery(document, 'pdf-viewer'));
+  // Reading marks all of the text, and a picture would show that. A press at the left edge takes the marks away. A PDF has no links
+  // there, and the scroll bar is on the other side. Chrome can lose a press on a view that it has only just set up, so after one
+  // (`isPressed`) the viewer is asked whether any text is still marked. A page around the viewer can show only a part of it.
+  const spotBesidePdf = async isPressed => {
+    if (!isPdfViewer || !isPdfMarked) return null;
+    if (isPressed) { isPdfMarked = !!await Promise.race([new Promise(r => { tellPdfText = r; askPdfViewer('getSelectedText'); }), pause(500)]); if (!isPdfMarked) return null; await pause(20); }
+    const box = inPdfViewer('#scroller'); if (!box) return null;
+    const seen = await Promise.race([new Promise(r => new IntersectionObserver((all, eye) => { eye.disconnect(); r(all[0].intersectionRect); }).observe(box)), pause(500)]);
+    if (!seen || seen.height < 5 || seen.left > rectOf(box).left + 1) return null;
+    return { x: seen.left + 2, y: (seen.top + seen.bottom) / 2, across: innerWidth, down: innerHeight };
+  };
+  // The viewer saves the very file that it shows. It asks the site again only when Chrome was not allowed to keep the file.
+  const savePdf = () => { if (!isPdfViewer) return null; const button = pdfState === 'success' && inPdfViewer('viewer-toolbar', 'viewer-download-controls', '#save'); if (button) button.click(); return !!button; };
+  // The file that a tab or a frame shows instead of a web page, or null. Inside a page only a PDF counts, because Chrome gives it no
+  // other way out. `bytes` is 0 when Chrome does not know the size, and `boxed` means that a sandbox may stop every download.
+  const shownFile = () => {
+    const pdf = isPdf(document); if (isPdfViewer || !pdf && (parent !== self || /^(text\/html|application\/xhtml\+xml)$/.test(mediaTypeOf(document)))) return null;
+    return { pdf, url: location.href, bytes: performance.getEntriesByType('navigation')[0]?.decodedBodySize || 0, boxed: isSandboxed(document) };
+  };
+  // Asks the site for the shown file again.
+  const saveShownFile = () => { const a = document.createElementNS(HTML_SPACE, 'a'); a.href = location.href; a.download = ''; a.click(); };
+  globalThis.turbotab = { pageRead, readPdf, spotBesidePdf, savePdf, shownFile, saveShownFile, fileField, pageArticle, locate, locateNearby, locatePicker, locatePlace, notePicture, pointerArrived, focusField, fieldOrigin, fillSecret, setValue, scrollPage, settle, hasTimers, waitText, countMatches, readByParent, slotBox, framePoint, frameShown, isBlank, armKeys, setFocusedValue, scrollTo: scrollToControl };
 })()"##

@@ -11,11 +11,33 @@ const PAGE_LOAD_LIMIT_NS: u64 = 15_000_000_000
 /// takes longer than this comes from a slow server.
 const HELD_BACK_REPLY_NS: u64 = 3_000_000_000
 
-/// Most cross-origin frames read inside one document.
+/// Most cross-origin frames and PDFs read inside one document.
 const MAX_READ_FRAMES: u64 = 12
 
 /// How deeply cross-origin frames may nest and still be read.
 const MAX_FRAME_DEPTH: u64 = 2
+
+/// How long Chrome may take to put its viewer into the document of a PDF, in nanoseconds.
+const PDF_VIEWER_WAIT_NS: u64 = 3_000_000_000
+
+/// Longest time that one question to the viewer waits for a PDF that is still loading, in milliseconds.
+const PDF_LOAD_SLICE_MS: u64 = 3_000
+
+/// The same time once the wait for all PDFs is over. A PDF that has loaded in the meantime answers faster than this.
+const LATE_PDF_SLICE_MS: u64 = 200
+
+/// How often TurboTab tries to take the marks off the text of a PDF. The first press nearly always does it.
+const MAX_PRESSES_BESIDE_PDF: u64 = 10
+
+/// How long Chrome may take to tell that a page sent the tab that it opened to an address, in nanoseconds.
+const EMPTY_TAB_NEWS_NS: u64 = 30_000_000
+
+/// How long the timers of a page may take to fill a tab that it opened, in nanoseconds. Chrome runs the timers of a page
+/// behind another tab only once a second, so one that is set to 600 ms can take a second longer.
+const HIDDEN_TIMERS_WAIT_NS: u64 = 1_600_000_000
+
+/// What the model reads about a PDF that is longer than the page script reads.
+const UNREAD_PDF_TEXT_NOTICE: str = "TurboTab reads the first 4 million characters of a PDF, and this one has more. A search does not cover the rest."
 
 /// The visible page as text, with every control numbered.
 pub struct PageView {
@@ -29,6 +51,13 @@ pub struct PageView {
     pub unsettled: str
     /// True when a click landed but the page never received it.
     pub missed_click: bool
+    /// Whether the tab shows a PDF file. `text` then holds all of it.
+    pub is_pdf: bool
+}
+
+/// A view of no page, for an answer about an address that led to none.
+pub fn PageView.empty() -> PageView {
+    PageView { url: "", title: "", text: "", screens_above: "0", screens_below: "0", unsettled: "", missed_click: false, is_pdf: false }
 }
 
 /// What one frame's page script returned.
@@ -41,6 +70,8 @@ priv struct FrameReading {
     /// Line indexes in `text` where unreadable child frames sit, in slot order.
     slots: Vec<u64>
     last_control: u64
+    /// Whether the document stands for a PDF file, whose text only Chrome's viewer has.
+    is_pdf: bool
 }
 
 /// Waits until the page settled after an action, without reading it. Used between steps.
@@ -67,7 +98,11 @@ pub fn BrowserSession.read_page_now(mut b: BrowserSession, whole: bool) -> PageV
             return b.read_settled_page(false)?
         }
         if b.call_page_agent(tab, 0, "turbotab.pageRead(${b.last_control_number},$whole)")? is .Some(json) {
-            return b.finish_view(tab, json, "", false)?
+            b.note_followed_links(tab, 0, std.json.Cursor.new(json))?
+            if tab >= b.tabs.len() || b.tabs[tab].number != b.active_tab {
+                continue
+            }
+            return b.finish_view(tab, json, whole, "", false)?
         }
     }
     fail BrowserError { kind: .TimedOut, message: "The page kept reloading and could not be read" }
@@ -78,6 +113,7 @@ priv fn BrowserSession.settle_and_read(mut b: BrowserSession, view: bool, patien
     let waited_for_text = false
     // When a page from a slow server may stop settling. 0 until such a page came.
     let late_page_until: u64 = 0
+    let has_waited_for_opener = false
     loop {
         b.drain_events()?
         let tab = b.active_tab_index()?
@@ -108,11 +144,17 @@ priv fn BrowserSession.settle_and_read(mut b: BrowserSession, view: bool, patien
         }
         let over = now >= deadline
         if reply is .Some(json) {
+            let settled = std.json.Cursor.new(json)
+            b.note_followed_links(tab, 0, settled)?
             let still = tab >= b.tabs.len() || b.tabs[tab].number != b.active_tab || b.is_waiting_for_network(tab, now)
             if still && !over {
                 continue
             }
-            let settled = std.json.Cursor.new(json)
+            if !over && !has_waited_for_opener && b.opener_of_empty_tab() is .Some(_) {
+                has_waited_for_opener = true
+                b.settle_opener_of_empty_tab(deadline)?
+                continue
+            }
             let why = settled.str_or("why", "") ?? ""
             let missed = missed_in_frame || (settled.bool_or("missed", false) ?? false)
             if !view {
@@ -130,11 +172,31 @@ priv fn BrowserSession.settle_and_read(mut b: BrowserSession, view: bool, patien
             }
             let page = try { std.bytes.to_str(settled.field("view")?.raw()?)? } catch { _ => fail unreadable_reply_error() }
             let unsettled = if still || b.tabs[tab].unfinished_requests(b.action_started_at) > 0 { b.describe_running_requests(tab) } else if b.tabs[tab].has_loading_frame(b.action_started_at) { "a frame is still loading" } else if blank && waited_for_text { "the page is still blank" } else if why.is_empty() { "" } else { "the page keeps changing" }
-            return .Some(b.finish_view(tab, page, unsettled, missed)?)
+            return .Some(b.finish_view(tab, page, false, unsettled, missed)?)
         }
         if over {
             return .None
         }
+    }
+}
+
+/// Takes over what the page script says about the links that were followed in a frame of a tab: how many files they asked
+/// for, and which of them lead to other programs. Closes the tab if it was only there for such a program.
+priv fn BrowserSession.note_followed_links(mut b: BrowserSession, tab: u64, frame: u64, settled: std.json.Cursor) needs { std.sys.Clock } fails { BrowserError } {
+    try {
+        b.downloads.expect_files(settled.u64_or("files", 0)?, std.sys.Clock.now())
+        let programs = settled.field("programs")?
+        while programs.next_elem()? is .Some(address) {
+            if tab >= b.tabs.len() || frame >= b.tabs[tab].frames.len() {
+                return
+            }
+            let frame_id = b.tabs[tab].frames[frame].frame_id.clone()
+            if b.leave_program_link(tab, frame_id, address.as_str()?, true) {
+                return
+            }
+        }
+    } catch {
+        _ => fail unreadable_reply_error()
     }
 }
 
@@ -145,8 +207,43 @@ priv fn BrowserSession.settle_acted_frame(mut b: BrowserSession, tab: u64, cap_m
         return false
     }
     match b.call_page_agent(tab, frame, "turbotab.settle($cap_ms,0,false,$patient)")? {
-        .Some(json) => std.json.Cursor.new(json).bool_or("missed", false) ?? false,
+        .Some(json) => {
+            let settled = std.json.Cursor.new(json)
+            b.note_followed_links(tab, frame, settled)?
+            settled.bool_or("missed", false) ?? false
+        },
         .None => false,
+    }
+}
+
+/// Waits for what the last step started in the page that opened the active tab, as long as that tab is empty. Many pages
+/// open a tab at once, because Chrome allows it only right after a click, and send it to an address when they know one.
+priv fn BrowserSession.settle_opener_of_empty_tab(mut b: BrowserSession, deadline: u64) needs { std.sys.Clock } fails { BrowserError } {
+    // Counted without the time that requests take.
+    let waited_for_timers: u64 = 0
+    while b.opener_of_empty_tab() is .Some(opener) {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            return
+        }
+        if b.is_waiting_for_network(opener, now) {
+            let _ = b.handle_next_message(50_000_000)?
+            continue
+        }
+        // The page is asked again and again, because a wait inside of it would last until its next timer.
+        let has_timers = b.call_page_agent(opener, 0, "turbotab.hasTimers()")? == .Some("true")
+        b.handle_messages_for(EMPTY_TAB_NEWS_NS)?
+        if opener >= b.tabs.len() {
+            return
+        }
+        let is_quiet = !has_timers && !b.is_waiting_for_network(opener, std.sys.Clock.now())
+        if is_quiet || waited_for_timers >= HIDDEN_TIMERS_WAIT_NS {
+            if b.call_page_agent(opener, 0, "turbotab.settle(0,0,false,false)")? is .Some(json) {
+                b.note_followed_links(opener, 0, std.json.Cursor.new(json))?
+            }
+            return
+        }
+        waited_for_timers += std.sys.Clock.now() - now
     }
 }
 
@@ -173,11 +270,11 @@ pub fn running_requests_text(n: u64) -> str {
     if n == 1 { "1 request is still running" } else { "$n requests are still running" }
 }
 
-/// Turns the main frame's reading into the view for the model and adds cross-origin frames.
-priv fn BrowserSession.finish_view(mut b: BrowserSession, tab: u64, json: str, move unsettled: str, missed_click: bool) -> PageView needs { std.sys.Clock } fails { BrowserError } {
+/// Turns the main frame's reading into the view for the model and adds cross-origin frames. `whole` reads all of those too.
+priv fn BrowserSession.finish_view(mut b: BrowserSession, tab: u64, json: str, whole: bool, move unsettled: str, missed_click: bool) -> PageView needs { std.sys.Clock } fails { BrowserError } {
     let reading = parse_frame_reading(json) catch { _ => fail unreadable_reply_error() }
     b.note_reading(tab, 0, reading.last_control)
-    let text = if reading.slots.is_empty() { reading.text.clone() } else { b.text_with_child_frames(tab, 0, reading, 0)? }
+    let text = b.text_with_child_frames(tab, 0, reading, whole, 0, std.sys.Clock.now())?
     if tab < b.tabs.len() {
         b.tabs[tab].url = reading.url.clone()
         b.tabs[tab].title = reading.title.clone()
@@ -190,6 +287,7 @@ priv fn BrowserSession.finish_view(mut b: BrowserSession, tab: u64, json: str, m
         screens_below: reading.below.clone(),
         unsettled,
         missed_click,
+        is_pdf: reading.is_pdf,
     }
 }
 
@@ -207,8 +305,14 @@ priv fn BrowserSession.note_reading(mut b: BrowserSession, tab: u64, frame: u64,
     }
 }
 
-/// Puts the text of each cross-origin frame where the frame sits in its parent's text.
-priv fn BrowserSession.text_with_child_frames(mut b: BrowserSession, tab: u64, parent: u64, reading: FrameReading, depth: u64) -> str needs { std.sys.Clock } fails { BrowserError } {
+/// Puts the text of each cross-origin frame and each PDF where it sits in its parent's text. `asked_at` is when the whole reading began.
+priv fn BrowserSession.text_with_child_frames(mut b: BrowserSession, tab: u64, parent: u64, reading: FrameReading, whole: bool, depth: u64, asked_at: u64) -> str needs { std.sys.Clock } fails { BrowserError } {
+    if reading.is_pdf {
+        return b.text_of_pdf(tab, parent, whole, asked_at)?
+    }
+    if reading.slots.is_empty() || depth > MAX_FRAME_DEPTH {
+        return reading.text.clone()
+    }
     b.discover_same_process_frames(tab, parent)?
     let inserts: Vec<str> = []
     for _ in reading.slots {
@@ -219,13 +323,15 @@ priv fn BrowserSession.text_with_child_frames(mut b: BrowserSession, tab: u64, p
     while tab < b.tabs.len() && frame < b.tabs[tab].frames.len() && read < MAX_READ_FRAMES {
         if b.tabs[tab].frames[frame].parent == parent && frame != parent {
             if b.locate_frame_slot(tab, frame)? is .Some(place) && place.slot < inserts.len() {
-                let call = "turbotab.pageRead(${b.last_control_number},false,${place.behind})"
+                let call = "turbotab.pageRead(${b.last_control_number},$whole,${place.behind})"
                 if b.call_page_agent(tab, frame, call)? is .Some(json) {
                     let child = parse_frame_reading(json) catch { _ => fail unreadable_reply_error() }
+                    b.note_followed_links(tab, frame, std.json.Cursor.new(json))?
                     b.note_reading(tab, frame, child.last_control)
                     read += 1
-                    let inner = if child.slots.is_empty() || depth >= MAX_FRAME_DEPTH { child.text.clone() } else { b.text_with_child_frames(tab, frame, child, depth + 1)? }
-                    inserts[place.slot] = if child.url.starts_with("chrome-error:") { "(a frame that could not be loaded)" } else { "== frame from ${url_host(child.url)}\n$inner\n== end of frame" }
+                    let inner = b.text_with_child_frames(tab, frame, child, whole, depth + 1, asked_at)?
+                    let what = if child.is_pdf { "PDF" } else { "frame" }
+                    inserts[place.slot] = if child.url.starts_with("chrome-error:") { "(a frame that could not be loaded)" } else { "== $what from ${url_host(child.url)}\n$inner\n== end of $what" }
                 }
             }
         }
@@ -234,11 +340,16 @@ priv fn BrowserSession.text_with_child_frames(mut b: BrowserSession, tab: u64, p
     if read == MAX_READ_FRAMES && reading.slots.len() > read {
         b.add_notice("The page has more than $MAX_READ_FRAMES frames. The rest were not read.")
     }
+    reading.text_with_inserts(inserts)
+}
+
+/// The text of a reading with one insert at each of its slots.
+priv fn FrameReading.text_with_inserts(r: FrameReading, inserts: Vec<str>) -> str {
     let out: Vec<str> = []
-    let lines = reading.text.split("\n")
+    let lines = r.text.split("\n")
     for i in 0..lines.len() + 1 {
-        for s in 0..reading.slots.len() {
-            if reading.slots[s] == i && !inserts[s].is_empty() {
+        for s in 0..r.slots.len() {
+            if r.slots[s] == i && !inserts[s].is_empty() {
                 out.push(inserts[s].clone())
             }
         }
@@ -247,6 +358,97 @@ priv fn BrowserSession.text_with_child_frames(mut b: BrowserSession, tab: u64, p
         }
     }
     std.text.join(out, "\n")
+}
+
+/// The text of the PDF that the document in the frame `holder` stands for. Chrome's viewer, which is a frame inside it, hands it over.
+/// The PDFs of a page load at the same time, so they share one wait, which counts from `asked_at`. Each gets at least one look.
+pub fn BrowserSession.text_of_pdf(mut b: BrowserSession, tab: u64, holder: u64, whole: bool, asked_at: u64) -> str needs { std.sys.Clock } fails { BrowserError } {
+    if tab >= b.tabs.len() || holder >= b.tabs[tab].frames.len() {
+        return ""
+    }
+    let holder_id = b.tabs[tab].frames[holder].frame_id.clone()
+    let has_viewer = false
+    let has_time = true
+    while has_time {
+        let wait_ms = if std.sys.Clock.now() < asked_at + PAGE_LOAD_LIMIT_NS { PDF_LOAD_SLICE_MS } else { LATE_PDF_SLICE_MS }
+        let frame: u64 = 1
+        while tab < b.tabs.len() && frame < b.tabs[tab].frames.len() {
+            if b.tabs[tab].frames[frame].is_inside(holder_id, holder) && b.call_page_agent(tab, frame, "turbotab.readPdf($whole,$wait_ms)")? is .Some(json) && json != "null" {
+                has_viewer = true
+                b.tabs[tab].has_read_pdf = true
+                let text = std.json.Cursor.new(json).str_or("text", "") ?? ""
+                if (std.json.Cursor.new(json).bool_or("unread", false) ?? false) && !b.notices.contains(UNREAD_PDF_TEXT_NOTICE) {
+                    b.add_notice(UNREAD_PDF_TEXT_NOTICE)
+                }
+                if !text.is_empty() {
+                    return text
+                }
+            }
+            frame += 1
+        }
+        let _ = b.handle_next_message(20_000_000)?
+        has_time = std.sys.Clock.now() < asked_at + if has_viewer { PAGE_LOAD_LIMIT_NS } else { PDF_VIEWER_WAIT_NS }
+    }
+    if has_viewer { "(This PDF is still loading. Look again)" } else { "(TurboTab found no PDF viewer in this browser)" }
+}
+
+/// The main content of a page as `turbotab.pageArticle` returned it, with the whole text of each PDF that it shows.
+pub fn BrowserSession.article_with_its_pdfs(mut b: BrowserSession, tab: u64, article: str) -> str needs { std.sys.Clock } fails { BrowserError } {
+    let reading = parse_frame_reading(article) catch { _ => fail unreadable_reply_error() }
+    let inserts: Vec<str> = []
+    for _ in reading.slots {
+        inserts.push("")
+    }
+    if !inserts.is_empty() {
+        b.discover_same_process_frames(tab, 0)?
+    }
+    let asked_at = std.sys.Clock.now()
+    let frame: u64 = 1
+    let read: u64 = 0
+    while !inserts.is_empty() && tab < b.tabs.len() && frame < b.tabs[tab].frames.len() {
+        if b.tabs[tab].frames[frame].parent == 0 && b.locate_frame_slot(tab, frame)? is .Some(place) && place.slot < inserts.len() && b.call_page_agent(tab, frame, "turbotab.shownFile()")? is .Some(json) && json != "null" {
+            if read == MAX_READ_FRAMES {
+                b.add_notice("The page shows more than $MAX_READ_FRAMES PDFs. The rest were not read.")
+                break
+            }
+            let url = std.json.Cursor.new(json).str_or("url", "") ?? ""
+            inserts[place.slot] = "== PDF from ${url_host(url)}\n${b.text_of_pdf(tab, frame, true, asked_at)?}\n== end of PDF"
+            read += 1
+        }
+        frame += 1
+    }
+    b.model_safe_text(reading.text_with_inserts(inserts))
+}
+
+/// Takes the marks off the text of the PDFs that the window shows. TurboTab selects all of it to read it, and a picture would
+/// show that. Only a press can do it, so the marks stay while a field beside the PDF has the focus.
+pub fn BrowserSession.clear_marks_in_pdfs(mut b: BrowserSession, tab: u64) needs { std.sys.Clock } fails { BrowserError } {
+    // A viewer can take the focus by itself, and then the others are not free until it got its own press. So they get a second turn.
+    if b.tabs[tab].has_read_pdf && b.press_beside_marked_pdfs(tab)? {
+        let _ = b.press_beside_marked_pdfs(tab)?
+    }
+}
+
+/// Presses beside the pages of each marked PDF that is free. Returns whether one was not free and another one got its press.
+priv fn BrowserSession.press_beside_marked_pdfs(mut b: BrowserSession, tab: u64) -> bool needs { std.sys.Clock } fails { BrowserError } {
+    let frame: u64 = 1
+    let presses: u64 = 0
+    let has_pressed = false
+    let has_left_out = false
+    while tab < b.tabs.len() && frame < b.tabs[tab].frames.len() {
+        if presses < MAX_PRESSES_BESIDE_PDF && b.call_page_agent(tab, frame, "turbotab.spotBesidePdf(${presses > 0})")? is .Some(json) && json != "null" {
+            if b.free_spot_in_window(tab, frame, json)? is .Some(spot) {
+                b.send_mouse_clicks(tab, spot, 1)?
+                presses += 1
+                has_pressed = true
+                continue
+            }
+            has_left_out = true
+        }
+        frame += 1
+        presses = 0
+    }
+    has_pressed && has_left_out
 }
 
 /// Where a child frame sits in its parent's text.
@@ -305,30 +507,59 @@ pub fn BrowserSession.discover_child_frames(mut b: BrowserSession, tab: u64) nee
 }
 
 /// Same-site frames of another origin share the parent's process and session, so Chrome does not
-/// announce them as targets. The frame tree lists them.
+/// announce them as targets. Neither does it announce the documents that stand for PDFs. The frame tree lists them all.
 priv fn BrowserSession.discover_same_process_frames(mut b: BrowserSession, tab: u64, parent: u64) needs { std.sys.Clock } fails { BrowserError } {
     let session = b.tabs[tab].frames[parent].session.clone()
     let call = b.queue_page_command(session, "Page.getFrameTree", "")
     let body = b.await_reply(call)?
-    let found: Vec<str> = []
-    try { collect_child_frame_ids(std.json.Cursor.new(body).field("frameTree")?, mut found)? } catch {
+    let found: Vec<(str, str)> = []
+    try { collect_frames_below(std.json.Cursor.new(body).field("frameTree")?, mut found)? } catch {
         std.json.Bad { .. } => fail unreadable_reply_error()
     }
     if tab >= b.tabs.len() {
         return
     }
-    for id in found {
+    for (id, parent_id) in found {
         if !b.tabs[tab].frames.any({ f => f.frame_id == id }) {
-            b.tabs[tab].frames.push(PageFrame { frame_id: id.clone(), session: session.clone(), world: .None, parent })
+            b.tabs[tab].frames.push(PageFrame { frame_id: id.clone(), session: session.clone(), world: .None, parent, parent_id: parent_id.clone() })
         }
+    }
+    b.check_parents_of_frames(tab)?
+}
+
+/// Finds out for each new frame which page script reads the document around it. A same-origin frame is read together with
+/// the document that holds it, so the frames inside it have that document's frame as their parent.
+priv fn BrowserSession.check_parents_of_frames(mut b: BrowserSession, tab: u64) needs { std.sys.Clock } fails { BrowserError } {
+    let frame: u64 = 1
+    while tab < b.tabs.len() && frame < b.tabs[tab].frames.len() {
+        if !b.tabs[tab].frames[frame].is_parent_checked && !b.tabs[tab].frames[frame].parent_id.is_empty() {
+            let id = b.tabs[tab].frames[frame].frame_id.clone()
+            let around = b.tabs[tab].index_of_frame(b.tabs[tab].frames[frame].parent_id)
+            while around != 0 && b.call_page_agent(tab, around, "turbotab.readByParent()")? == .Some("true") && tab < b.tabs.len() && around < b.tabs[tab].frames.len() {
+                around = b.tabs[tab].index_of_frame(b.tabs[tab].frames[around].parent_id)
+            }
+            if tab >= b.tabs.len() {
+                return
+            }
+            // A frame can leave the page meanwhile, and the others then move up.
+            frame = b.tabs[tab].index_of_frame(id)
+            if frame != 0 {
+                b.tabs[tab].frames[frame].parent = around
+                b.tabs[tab].frames[frame].is_parent_checked = true
+            }
+        }
+        frame += 1
     }
 }
 
-priv fn collect_child_frame_ids(tree: std.json.Cursor, mut out: Vec<str>) fails { std.json.Bad } {
+/// Collects the ids of all frames below the top of a frame tree, each with the id of the frame around it.
+priv fn collect_frames_below(tree: std.json.Cursor, mut out: Vec<(str, str)>) fails { std.json.Bad } {
     if tree.opt_field("childFrames")? is .Some(children) {
+        let parent_id = tree.field("frame")?.field("id")?.as_str()?
         let rest = children
         while rest.next_elem()? is .Some(child) {
-            out.push(child.field("frame")?.field("id")?.as_str()?)
+            out.push((child.field("frame")?.field("id")?.as_str()?, parent_id.clone()))
+            collect_frames_below(child, mut out)?
         }
     }
 }
@@ -348,7 +579,14 @@ priv fn parse_frame_reading(json: str) -> FrameReading fails { std.json.Bad, std
         below: std.bytes.to_str(root.field("down")?.raw()?)?,
         slots,
         last_control: root.u64_or("ref", 0)?,
+        is_pdf: root.bool_or("pdf", false)?,
     }
+}
+
+test "all frames of a tree are found with the frame around each" {
+    let found: Vec<(str, str)> = []
+    collect_frames_below(std.json.Cursor.new(r#"{"frame":{"id":"top"},"childFrames":[{"frame":{"id":"a"},"childFrames":[{"frame":{"id":"b"}}]},{"frame":{"id":"c"}}]}"#), mut found)?
+    assert found == [("a", "top"), ("b", "a"), ("c", "top")]
 }
 
 test "a frame reading keeps its text, slots and last control number" {

@@ -31,7 +31,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Poll, std.sys.Process, std.sy
 }
 
 /// Runs one command with its own Chrome and prints the answer. Returns the exit code, which is 1 when a step failed or
-/// the page tried to download a file.
+/// a download was blocked or failed.
 priv fn run_single_command(command: TurboTabCommand) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { BrowserError, std.sys.IoError } {
     let started_at = std.sys.Clock.now()
     let b = command.start_browser()?
@@ -46,15 +46,30 @@ priv fn run_single_command(command: TurboTabCommand) -> u8 needs { std.sys.Stdio
     }
     let script = if command.action == "run" { std.sys.Stdio.read_all_bytes(MAX_REQUEST_BYTES)?.into_str_lossy() } else { "" }
     let answer = b.tool_open_page(command.url, "")?
-    let has_blocked_download = answer.has_failed
-    // An address that leads to a file opens no page. A page that also tries to download a file can still be read and used.
-    let is_only_a_file = has_blocked_download && b.tabs[b.active_tab_index()?].url == "about:blank"
-    if !is_only_a_file && command.action != "look" {
-        if has_blocked_download {
-            std.sys.Stdio.eprintln("turbotab: The page tried to download a file. TurboTab blocks downloads")
+    let has_failed_download = b.has_failed_download
+    let is_refused = answer.has_failed && !has_failed_download
+    let has_file = has_failed_download || b.downloads.has_begun()
+    // An address that leads to a file opens no page. A page that also offers a file can still be read and used.
+    let has_page = !is_refused && !(has_file && b.tabs[b.active_tab_index()?].url == "about:blank")
+    let has_skipped_steps = !has_page && !script.trim().is_empty()
+    if has_skipped_steps {
+        std.sys.Stdio.eprintln("turbotab: No step was run, because the address ${if is_refused { "could not be opened" } else { "leads to a file" }}.")
+    }
+    if has_page && command.action != "look" {
+        if has_file {
+            std.sys.Stdio.eprintln("turbotab: ${if b.downloads.folder.is_empty() { BLOCKED_DOWNLOAD_NOTICE } else if has_failed_download { "A file that the page offered did not arrive." } else { "The page also saved a file in ${b.downloads.folder}." }}")
         }
         if command.action == "read" { answer.text = b.tool_read_article(0)? } else { answer = b.tool_run_steps(script, "")? }
     }
     std.sys.Stdio.write_out("${answer.text}\n")?
-    if answer.has_failed || has_blocked_download { 1 } else { 0 }
+    // The browser ends with this command, and a file that is still on its way would end with it.
+    if b.downloads.is_waiting_for_files() {
+        b.await_every_download()?
+        std.sys.Stdio.write_out("${b.tool_look_at_page("", false)?}\n")?
+    }
+    let has_lost_file = b.downloads.is_waiting_for_files()
+    if has_lost_file {
+        std.sys.Stdio.eprintln("turbotab: A file did not arrive before this command ended.")
+    }
+    if answer.has_failed || has_failed_download || b.has_failed_download || has_skipped_steps || has_lost_file { 1 } else { 0 }
 }

@@ -10,7 +10,7 @@ pub fn run_sign_in_window(command: TurboTabCommand) needs { std.sys.Stdio, std.s
     if std.os.linux() && (std.sys.Env.var("DISPLAY") ?? "").is_empty() && (std.sys.Env.var("WAYLAND_DISPLAY") ?? "").is_empty() {
         fail BrowserError { kind: .Refused, message: "turbotab login shows a window, and there is no display here. Sign in on a computer with one and copy the folder of the saved login" }
     }
-    let b = BrowserSession.start(command.launch_options(), command.secret_vault()?)?
+    let b = BrowserSession.start(command.launch_options(), FileFolders { downloads: "", uploads: [] }, command.secret_vault()?)?
     defer b.close()
     let hosts = std.text.join(b.reach.only_hosts, ", ")
     b.go_to_address(command.url)?

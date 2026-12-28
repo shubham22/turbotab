@@ -54,6 +54,14 @@ test('one name in two frames is reported, not guessed', async () => {
   });
 });
 
+test('plain text in a frame can be named when the page around it has no such text', async () => {
+  // Only a script listens here, so the text is no control and has no number.
+  const tile = said => `<div id="t" style="width:200px;height:40px">Tile</div><script>t.addEventListener('click',()=>{t.textContent='${said}'})</script>`, frame = origin => `<iframe src="${origin}/tile" width="300" height="80"></iframe>`; site.pages['/tile'] = tile('OPENED');
+  await forBothOrigins(origin => `${frame(origin)}<iframe src="${origin}/tile" style="visibility:hidden"></iframe>`, async origin => assert.match(await act('click "Tile"'), /OPENED/, origin));
+  await forBothOrigins(origin => tile('OUTER') + frame(origin), async origin => assert.match(await act('click "Tile"'), /OUTER/, origin));
+  await forBothOrigins(origin => frame(origin) + frame(origin), async origin => assert.match(await act('click "Tile"'), /matches 2 places/, origin));
+});
+
 test('a control in a frame inside another frame counts once', async () => {
   site.pages['/inner'] = `<button onclick="this.textContent='JOINED'">Subscribe</button>`;
   for (const [middle, inner] of [['', ''], ['', site.otherUrl], [site.otherUrl, ''], [site.otherUrl, site.url]]) {

@@ -2,16 +2,16 @@
 
 TurboTab is a fast, locked-down browser for AI agents. It drives headless Chrome over a private pipe and gives an agent six tools over the Model Context Protocol (MCP).
 
-An agent can send a whole form as one call. TurboTab runs the steps, waits for the requests and short timers they start, and returns only the lines that changed. It blocks private networks by default, and it can type a password without showing it to the agent.
+An agent can send a whole form as one call. TurboTab runs the steps, waits for the requests and short timers they start, and returns only the lines that changed. It blocks private networks by default, and it can type a password without showing it to the agent. It reads PDFs like web pages, and it saves and uploads files once you name a folder for them.
 
-TurboTab is a single binary of 1.2 MB, written in [Blood](https://github.com/anomalyco/blood). It uses about 5.5 MB of memory, not counting Chrome, and is MIT licensed.
+TurboTab is a single binary of 1.4 MB, written in [Blood](https://github.com/anomalyco/blood). It uses about 5.5 MB of memory, not counting Chrome, and is MIT licensed.
 
 ## Quick start
 
 You need [Google Chrome](https://www.google.com/chrome) or Chromium on one of these systems.
 
 - A Mac with Apple silicon and macOS 15 or newer.
-- Linux on x86_64 or arm64 with glibc 2.34 or newer, such as Debian 12 or Ubuntu 22.04.
+- Linux on x86_64 or arm64 with glibc 2.34 or newer, such as Debian 12, Ubuntu 22.04 or Amazon Linux 2023.
 
 TurboTab does not run on Windows or on Macs with an Intel processor.
 
@@ -51,11 +51,11 @@ If you have Node, such a client can also start TurboTab from [npm](https://www.n
 { "mcpServers": { "turbotab": { "command": "npx", "args": ["-y", "turbotab", "mcp"] } } }
 ```
 
-npm then keeps running next to TurboTab, which takes about 100 MB of memory and adds about 0.2 s to every start. The installer avoids both. npx starts the newest version each time, unless you have installed the package yourself or name a version, as in `turbotab@0.4.0`.
+npm then keeps running next to TurboTab, which takes about 100 MB of memory and adds about 0.2 s to every start. The installer avoids both. npx starts the newest version each time, unless you have installed the package yourself or name a version, as in `turbotab@0.5.0`.
 
 If TurboTab does not find Chrome, set `TURBOTAB_BROWSER` to its path. For an agent, add `"--browser", "/path/to/chrome"` to the `args` of the entry instead. On Ubuntu, install Google Chrome, because Ubuntu's own Chromium is a snap package that we have not tested. Apple has not notarized TurboTab, so macOS blocks a copy that you download with a web browser. The installer and a [build from source](#build-from-source) are not affected.
 
-TurboTab also works from a shell. `run` reads its steps from standard input. A command ends with exit code 1 if it fails, also if only a step fails or a download is blocked.
+TurboTab also works from a shell. `run` reads its steps from standard input. A command ends with exit code 1 if it fails, also if only a step fails or a file does not arrive.
 
 ```sh
 ~/.local/bin/turbotab look https://news.ycombinator.com
@@ -152,14 +152,16 @@ When a page repeats the menu of the previous page, TurboTab replaces it with one
 
 | Tool | What it does |
 |---|---|
-| `open` | Opens a URL and returns the visible text |
-| `act` | Runs up to 50 steps and returns what changed. Steps click, type, fill in secrets, select, press keys, scroll, hover, wait, open URLs, go back or forward, reload and answer dialogs |
+| `open` | Opens a URL and returns the visible text of the page or the PDF |
+| `act` | Runs up to 50 steps and returns what changed. Steps click, double-click, drag, type, fill in secrets, select, press keys, scroll, hover, wait, open URLs, go back or forward, reload and answer dialogs. With a [folder for files](#save-and-upload-files) they also upload files and save the one that a tab shows |
 | `look` | Returns the part of the page near the viewport again. With `all`, it covers the whole page from the top, up to 14 KB |
 | `read` | Returns the main text of an article or table without controls, up to 14 KB at a time |
 | `shot` | Takes a JPEG screenshot of the viewport |
 | `tabs` | Lists, switches and closes tabs |
 
 `open`, `act` and `look` accept `find`. It searches the whole page and returns the lines that contain a text, or any of several texts separated by `|`, as in `price | shipping`.
+
+A chart or a map that a page draws on a `<canvas>` has no controls with numbers. The agent takes a screenshot of it and clicks a place in the picture, as in `click 640,300`.
 
 An answer holds at most 14 KB of page text, so that one long page does not fill the context of the model. When TurboTab cuts an answer, it says how much is left. Start TurboTab with `--no-answer-limit` if your agent should get long pages whole.
 
@@ -174,6 +176,8 @@ TurboTab treats every page as hostile. By default it keeps pages away from your 
 | `--only HOST` | The browser reaches only this host. Repeat it for more hosts, and write `*.example.com` for subdomains. A private host on this list needs no `--allow-private` |
 | `--allow-private HOST` | Allows a private address, such as `localhost` |
 | `--secret NAME@HOST` | Lets the agent type the environment variable `NAME` into pages on `HOST` without seeing it. The value must have at least 8 characters |
+| `--downloads DIR` | Saves the files that pages offer in the folder `DIR`. Without it every download is blocked |
+| `--uploads DIR@HOST` | Lets the agent upload files from the folder `DIR` to pages on `HOST`. Repeat it for more folders and hosts |
 | `--no-answer-limit` | Sends long pages whole instead of 14 KB per answer |
 | `--browser PATH` | Runs this Chrome. The variable `TURBOTAB_BROWSER` does the same |
 | `--show` | Shows the browser window |
@@ -187,6 +191,23 @@ claude mcp add turbotab -e SHOP_PASSWORD="$SHOP_PASSWORD" -- ~/.local/bin/turbot
 In other MCP clients the options go into `args` and the password into `env`.
 
 [SECURITY.md](SECURITY.md) explains each protection and what it does not cover.
+
+## Save and upload files
+
+By default a page can neither save a file on your computer nor get one from it. If your agent needs files, name one folder for each direction. The folder for uploads must exist, and TurboTab makes the one for downloads if the folder above it exists. Run these commands in the folder in which your agent works. If you added TurboTab there before, run `claude mcp remove --scope local turbotab` first and repeat your other options in the new command.
+
+```sh
+mkdir -p ~/agent-uploads
+claude mcp add turbotab -- ~/.local/bin/turbotab mcp --downloads ~/agent-downloads --uploads ~/agent-uploads@shop.example
+```
+
+TurboTab saves the files that a page offers. It puts a number in front of the name, never writes over another file and tells the agent what it saved, as in `saved file "1-invoice.pdf" (48213 bytes)`. The agent opens saved files with its own tools.
+
+The step `save` keeps the PDF, picture or text file that a tab shows. Chrome asks the site again for a picture or a text, and also for a PDF that the site does not let it keep. TurboTab tells the agent when that picture or text comes back with another size, and it keeps nothing but a PDF in place of a PDF. It does not notice other changes, so a saved file can differ from what the tab shows.
+
+The step `upload "Resume" resume.pdf` puts a file into a file field, and `upload 12 front.jpg | back.jpg` puts in two. The agent can upload only the files that lie directly in the folder, and only to the host that you named for it. Hidden files, links and subfolders do not count. Name the exact host without a port. `shop.example` does not cover `www.shop.example`, and `*.shop.example` covers every subdomain. The page must use https, unless its host is private, such as `localhost`.
+
+TurboTab does not check what is in a file. Use folders that hold nothing else and lie outside your projects, and treat a saved file like one from a stranger.
 
 ## Keep a login
 
@@ -280,16 +301,19 @@ Batching lets an agent send many steps in one model turn, and a diff sends only 
 
 ## Limits
 
-- TurboTab does not support file uploads, drag and drop, double-clicks or clicks inside a `<canvas>`.
-- It cannot read PDFs, canvas text, CSS `::before` and `::after` content, or closed shadow roots.
-- It blocks every download. A call that causes one fails and says so. If the site takes a moment to send the file, the next answer reports it instead.
+- TurboTab cannot read canvas text, CSS `::before` and `::after` content, or closed shadow roots.
+- It reads at most the first 4 million characters of a PDF, and a search does not cover the rest. It cannot open a PDF that needs a password. A scanned PDF has no text to read, so the agent has to take a screenshot of it. Chrome's small headless shell shows no PDFs and treats them as downloads. Google Chrome and Chromium show them.
+- A place such as `640,300` works only on a `<canvas>` or an SVG drawing that has not moved since the last screenshot, and not in a frame of another site. A drag needs both ends in the same frame and on the screen together.
+- It uploads files only through a file field. It does not upload whole folders, and it does not support pages that take files only by drag and drop or with `showOpenFilePicker`.
+- One browser saves at most 500 files and 5 GB. When a script starts more than 10 downloads within a second, Chrome drops the others, and TurboTab does not hear of them. An answer waits up to 30 s for a file. A longer download goes on, and a later answer reports it. The same can happen when a script of the page starts the download and the site takes a moment to send the file.
+- It starts no other programs. When a link leads to a mail address, a phone number or a meeting app, TurboTab blocks it and tells the agent where it leads.
 - It keeps cookies and logins only with `--profile`, and it cannot use the profile of your own Chrome.
 - It has no proxy support, does not solve CAPTCHAs and does not hide that it is automated.
 - It removes WebRTC, so video calls do not work.
 - It cannot open a few Google hosts that Chrome uses for its own background requests, such as `safebrowsing.google.com`.
 - It has no model or agent loop, so you bring your own agent.
-- On Linux, TurboTab is tested with Debian's Chromium only. The x86_64 tests ran in emulation on a Mac.
-- Blood is pre-alpha and changes often. TurboTab builds with Blood 0.0.22.
+- On arm64 Linux, TurboTab is tested only with Debian's Chromium. On x86_64 it is also tested with Google Chrome.
+- Blood is pre-alpha and changes often. TurboTab builds with Blood 0.0.25.
 
 ## Work on TurboTab
 
@@ -301,7 +325,7 @@ TURBOTAB_BROWSER="/path/to/Chrome" tests/run.sh
 
 `blood test` covers the parts without a browser. `tests/run.sh` needs Node 22 or newer and drives a real Chrome through adversarial and edge-case pages.
 
-`release/build_mac_download.sh` builds the download from the last commit. The same source gives the same checksum when you use the same Apple SDK, so you can check that a release matches this code. Version 0.4.0 was built with the macOS 27.3 SDK. `release/build_linux_download.sh` builds both Linux downloads in Docker. `release/build_npm_package.sh` packs the downloads of a published release for npm.
+`release/build_mac_download.sh` builds the download from the last commit. The same source gives the same checksum when you use the same Apple SDK, so you can check that a release matches this code. Version 0.5.0 was built with the macOS 27.3 SDK. `release/build_linux_download.sh` builds both Linux downloads in Docker. `release/build_npm_package.sh` packs the downloads of a published release for npm.
 
 ## License
 

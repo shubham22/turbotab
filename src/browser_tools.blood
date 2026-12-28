@@ -13,9 +13,6 @@ const ANSWER_HEADER_BYTES: u64 = 2_000
 /// An answer that is cut leaves out at most this much to end after a whole line.
 const MAX_LEFT_OUT_BYTES: u64 = 1_000
 
-/// What a PDF document answers with, because its viewer has no text for TurboTab.
-const PDF_NOTICE: str = "This is a PDF, which TurboTab cannot read yet."
-
 /// Lines shown before and after each match of `find`, while the result is short.
 const FIND_CONTEXT_LINES: u64 = 2
 
@@ -27,6 +24,12 @@ const MAX_NEIGHBOUR_OPTIONS_BYTES: u64 = 100
 
 /// How long Chrome gets to announce a download after steps that changed nothing visible, in nanoseconds.
 const LATE_DOWNLOAD_WAIT_NS: u64 = 30_000_000
+
+/// How long after a link Chrome may take to ask whether to open another program, in nanoseconds. On Linux it first looks for one.
+const LATE_QUESTION_WAIT_NS: u64 = 500_000_000
+
+/// How long a server may take to send the file of a link or an address before the answer goes out without it, in nanoseconds.
+const LINK_DOWNLOAD_WAIT_NS: u64 = 5_000_000_000
 
 /// Longest list of lines that `find` answers with, in bytes. A common word would otherwise bring back most of the page.
 const MAX_FOUND_BYTES: u64 = 5_000
@@ -51,22 +54,40 @@ priv enum ShownPart {
 /// The answer to `open` or `act`. A failed call has one too, because the page may have changed before it failed.
 pub struct PageActionAnswer {
     pub text: str
-    /// Whether a step failed or the page tried to download a file. The MCP server reports it as a tool error.
+    /// Whether a step failed or a download was refused or failed. The MCP server reports it as a tool error.
     pub has_failed: bool
 }
 
 /// Opens a web address in the active tab and answers with the settled page, or with the lines that match `find`.
-/// An address that leads to a file counts as failed, because TurboTab does not download it.
-pub fn BrowserSession.tool_open_page(mut b: BrowserSession, asked_url: str, find: str) -> PageActionAnswer needs { std.sys.Clock, std.sys.Random } fails { BrowserError } {
+/// An address that leads to a file counts as failed when the file was not saved.
+pub fn BrowserSession.tool_open_page(mut b: BrowserSession, asked_url: str, find: str) -> PageActionAnswer needs { std.sys.Clock, std.sys.Random, std.sys.Fs } fails { BrowserError } {
+    // A tab that a page opened for a file may have closed by now.
+    b.drain_events()?
     b.accept_dialogs = false
-    b.has_blocked_download = false
-    b.go_to_address(asked_url)?
-    let view = b.read_settled_page(false)?
-    let text = match b.answer_with_matches(view, "", find)? {
-        .Some(answer) => answer,
-        .None => b.answer_with_page(view, "", .NewPage)?,
+    b.has_failed_download = false
+    b.downloads.begin_call()
+    let call_started_at = std.sys.Clock.now()
+    b.go_to_address(asked_url) catch {
+        // The notices say where the address led, so they belong to this answer and not to the next one.
+        BrowserError { kind: .Refused, message } if !b.notices.is_empty() => {
+            return PageActionAnswer { text: b.format_page_answer("$message.", PageView.empty(), "")?, has_failed: true }
+        },
+        e => fail e,
     }
-    PageActionAnswer { text, has_failed: b.has_blocked_download }
+    // A page that did load can ask for a file right away, so this has to be known before the page settles.
+    let leads_to_file = b.downloads.asked_for > 0
+    let view = b.read_settled_page(false)?
+    let has_waited = b.await_asked_files(LINK_DOWNLOAD_WAIT_NS)?
+    if b.await_downloads(call_started_at)? || has_waited {
+        view = b.read_page_now(false)?
+    }
+    b.report_downloads()?
+    let report = if leads_to_file { "The address leads to a file, so this tab shows no new page." } else { "" }
+    let text = match b.answer_with_matches(view, report, find)? {
+        .Some(answer) => answer,
+        .None => b.answer_with_page(view, report, if leads_to_file { .Changes } else { .NewPage })?,
+    }
+    PageActionAnswer { text, has_failed: b.has_failed_download }
 }
 
 /// Sends the active tab to a web address that the network rules allow. Does not wait for the page.
@@ -75,28 +96,57 @@ pub fn BrowserSession.go_to_address(mut b: BrowserSession, asked_url: str) needs
     let tab = b.active_tab_index()?
     let session = b.tabs[tab].frames[0].session.clone()
     b.tabs[tab].reached_private_address = false
+    // From here on the tab is the model's own, so it stays open also when its page had asked for a file.
+    b.tabs[tab].opener_id = ""
+    b.tabs[tab].led_to = ""
     b.action_started_at = std.sys.Clock.now()
+    if b.tabs[tab].unseen_question_since is .Some(since) {
+        // Chrome takes its question back only when the tab leaves the site. A question that comes later would stay on the next page.
+        let now = std.sys.Clock.now()
+        if since + LATE_QUESTION_WAIT_NS > now {
+            b.handle_messages_for(since + LATE_QUESTION_WAIT_NS - now)?
+        }
+        let leave = b.queue_page_command(session, "Page.navigate", r#"{"url":"about:blank"}"#)
+        let _ = b.await_reply(leave)?
+    }
+    let asked_at = std.sys.Clock.now()
     let call = b.queue_page_command(session, "Page.navigate", "{\"url\":${json_string_literal(url)}}")
     let body = b.await_reply(call)?
     let error = std.json.Cursor.new(body).str_or("errorText", "") ?? ""
+    let http_status = b.tabs[tab].http_status
+    if !error.is_empty() && error != "net::ERR_ABORTED" {
+        b.await_error_page(body, asked_at)?
+    }
+    if (error == "net::ERR_ABORTED" || error == "net::ERR_BLOCKED_BY_ADMINISTRATOR") && b.tabs[b.active_tab_index()?].led_to == ANOTHER_PROGRAM {
+        fail BrowserError { kind: .Refused, message: "The page could not be opened. Its address leads to another program" }
+    }
     if error == "net::ERR_NAME_NOT_RESOLVED" && !b.reach.only_hosts.is_empty() {
         fail BrowserError { kind: .Refused, message: "The page could not be opened. Its host does not exist or a redirect left the --only list" }
     }
     if error == "net::ERR_HTTP_RESPONSE_CODE_FAILURE" {
-        fail BrowserError { kind: .StepFailed, message: "The server answered with HTTP ${b.tabs[tab].http_status} and no page" }
+        fail BrowserError { kind: .StepFailed, message: "The server answered with HTTP $http_status and no page" }
+    }
+    if error == "net::ERR_BLOCKED_BY_ADMINISTRATOR" {
+        fail BrowserError { kind: .Refused, message: "The page could not be opened. Its address leads to another program, or your organization blocks it" }
     }
     if !error.is_empty() && error != "net::ERR_ABORTED" {
         fail BrowserError { kind: .StepFailed, message: "The page could not be opened. Chrome reported $error" }
     }
+    if std.json.Cursor.new(body).bool_or("isDownload", false) ?? false {
+        b.downloads.asked_for += 1
+    }
 }
 
 /// Runs steps, one per line, and answers with what changed on the page, or with the lines that match `find`.
-pub fn BrowserSession.tool_run_steps(mut b: BrowserSession, script: str, find: str) -> PageActionAnswer needs { std.sys.Clock, std.sys.Random } fails { BrowserError } {
+pub fn BrowserSession.tool_run_steps(mut b: BrowserSession, script: str, find: str) -> PageActionAnswer needs { std.sys.Clock, std.sys.Random, std.sys.Fs } fails { BrowserError } {
     let steps = parse_page_steps(script)?
     let _ = b.active_tab_index()?
-    b.drain_events()?
+    b.catch_up_with_page()?
     b.accept_dialogs = false
-    b.has_blocked_download = false
+    b.has_failed_download = false
+    b.downloads.begin_call()
+    b.opened_picker = .None
+    let call_started_at = std.sys.Clock.now()
     let outcome = b.run_page_steps(steps)?
     if !outcome.failure.is_empty() && !b.step_page_words.is_empty() {
         b.page_quotes.push(b.model_safe_text(b.step_page_words))
@@ -106,11 +156,32 @@ pub fn BrowserSession.tool_run_steps(mut b: BrowserSession, script: str, find: s
         e => fail e,
     }
     if outcome.failure.is_empty() {
-        b.wait_for_late_download(view)?
+        outcome.failure = b.unused_picker_problem(steps[steps.len() - 1])
+        if !outcome.failure.is_empty() {
+            outcome.done -= 1
+        }
     }
+    let has_waited = false
+    if outcome.failure.is_empty() {
+        has_waited = b.wait_for_late_download(view)?
+        if steps.any({ step => step.is_at_place() }) {
+            b.add_notice("What a canvas shows is not in the text. Use shot to see it.")
+        }
+        if view.is_pdf && steps.any({ step => step is .ScrollPage { .. } }) {
+            b.add_notice("The text of a PDF stays the same when it scrolls. Use shot to see the page.")
+        }
+    }
+    // Only a step that waits is there for a download of an earlier call.
+    if b.await_downloads(if steps.any({ step => step is .WaitMilliseconds { .. } | .WaitForText { .. } }) { 0 } else { call_started_at })? || has_waited {
+        view = b.read_page_now(false)?
+    }
+    if b.leave_unused_tab()? {
+        view = b.read_page_now(false)?
+    }
+    b.report_downloads()?
     let report = if !outcome.failure.is_empty() {
         "Step ${outcome.done + 1} of ${outcome.total} failed and later steps were not run. ${outcome.failure}."
-    } else if b.has_blocked_download {
+    } else if b.has_failed_download {
         "The steps ran, but the file did not arrive."
     } else if view.missed_click {
         "Done, but the page did not receive the pointer."
@@ -123,22 +194,18 @@ pub fn BrowserSession.tool_run_steps(mut b: BrowserSession, script: str, find: s
         .Some(answer) => answer,
         .None => b.answer_with_page(view, report, .Changes)?,
     }
-    PageActionAnswer { text, has_failed: !outcome.failure.is_empty() || b.has_blocked_download }
+    PageActionAnswer { text, has_failed: !outcome.failure.is_empty() || b.has_failed_download }
 }
 
-/// Waits for a download when the steps changed nothing visible on the page. Chrome announces some downloads a few
-/// milliseconds after the click.
-priv fn BrowserSession.wait_for_late_download(mut b: BrowserSession, view: PageView) needs { std.sys.Clock } fails { BrowserError } {
+/// Waits for the files that the steps asked for, and for a moment also when they changed nothing visible on the page. Chrome
+/// announces a download only once the server answers. Returns whether a file was due, so that the page may have changed meanwhile.
+priv fn BrowserSession.wait_for_late_download(mut b: BrowserSession, view: PageView) -> bool needs { std.sys.Clock } fails { BrowserError } {
+    let has_waited = b.await_asked_files(LINK_DOWNLOAD_WAIT_NS)?
     let tab = b.active_tab_index()?
-    if view.text.replace(" focused]", "]") != b.tabs[tab].seen_text.replace(" focused]", "]") {
-        return
+    if view.text.replace(" focused]", "]") == b.tabs[tab].seen_text.replace(" focused]", "]") {
+        b.await_another_download(0, LATE_DOWNLOAD_WAIT_NS)?
     }
-    let deadline = std.sys.Clock.now() + LATE_DOWNLOAD_WAIT_NS
-    let now = std.sys.Clock.now()
-    while !b.has_blocked_download && now < deadline {
-        let _ = b.handle_next_message(deadline - now)?
-        now = std.sys.Clock.now()
-    }
+    has_waited
 }
 
 /// The lines of the whole page that contain `find`. When no line does, what changed on a page the model saw
@@ -146,7 +213,7 @@ priv fn BrowserSession.wait_for_late_download(mut b: BrowserSession, view: PageV
 /// error page. The page does not count as seen.
 priv fn BrowserSession.answer_with_matches(mut b: BrowserSession, settled: PageView, report: str, find: str) -> Option<str> needs { std.sys.Clock, std.sys.Random } fails { BrowserError } {
     let tab = b.active_tab_index()?
-    if find.trim().is_empty() || b.tabs[tab].http_status >= 400 || b.tabs[tab].media_type == "application/pdf" {
+    if find.trim().is_empty() || b.tabs[tab].http_status >= 400 {
         return .None
     }
     let view = b.read_page_now(true)?
@@ -184,8 +251,10 @@ priv fn BrowserSession.answer_with_found_lines(mut b: BrowserSession, settled: P
 }
 
 /// Answers with the page as it is. `find` keeps only matching lines, `whole` covers all of the page.
-pub fn BrowserSession.tool_look_at_page(mut b: BrowserSession, find: str, whole: bool) -> str needs { std.sys.Clock, std.sys.Random } fails { BrowserError } {
+pub fn BrowserSession.tool_look_at_page(mut b: BrowserSession, find: str, whole: bool) -> str needs { std.sys.Clock, std.sys.Random, std.sys.Fs } fails { BrowserError } {
+    b.catch_up_with_page()?
     let view = b.read_page_now(whole || !find.is_empty())?
+    b.report_downloads()?
     if whole && find.is_empty() {
         // The next answer compares against the usual part of the page, so this one is not remembered.
         return b.format_page_answer("", view, "${view.title}\n${view.url}\n\n${view.text}")?
@@ -199,25 +268,36 @@ pub fn BrowserSession.tool_look_at_page(mut b: BrowserSession, find: str, whole:
     b.format_page_answer(found.report(find), view, found.text)?
 }
 
-/// Answers with the main content as plain text, without control numbers, from byte `from` on.
+/// Answers with the main content as plain text, without control numbers, from byte `from` on. A PDF is all content.
 pub fn BrowserSession.tool_read_article(mut b: BrowserSession, from: u64) -> str needs { std.sys.Clock, std.sys.Random } fails { BrowserError } {
-    b.drain_events()?
+    b.catch_up_with_page()?
     let tab = b.active_tab_index()?
-    if b.tabs[tab].media_type == "application/pdf" {
-        return PDF_NOTICE
-    }
     let Option.Some(json) = b.call_page_agent(tab, 0, "turbotab.pageArticle()")? else {
         fail BrowserError { kind: .StepFailed, message: "The page was replaced by a new one. Read again" }
     }
-    let text = b.model_safe_text(std.json.Cursor.new(json).str_or("text", "") ?? "")
+    let is_pdf = std.json.Cursor.new(json).bool_or("pdf", false) ?? false
+    let text = if is_pdf { b.read_page_now(true)?.text } else { b.article_with_its_pdfs(tab, json)? }
     if from >= text.len() && from > 0 {
         return "There is no text after byte $from. The article has ${text.len()} bytes."
     }
     let start = std.bytes.utf8_safe_prefix_len(text, from)
     let end = end_of_shown_lines(text, start, b.max_answer_bytes)
-    let part: str = text[start..end].clone()
-    let more = if end < text.len() { "\nMore text follows. Continue with from $end of ${text.len()}." } else { "" }
-    "${fence_untrusted_page_text(part, random_hex_word(4)?)}$more"
+    let out = b.take_notices()
+    out.push(b.fence_with_page_quotes(text[start..end])?)
+    if end < text.len() {
+        out.push("More text follows. Continue with from $end of ${text.len()}.")
+    }
+    std.text.join(out, "\n")
+}
+
+/// Fences page text for an answer, below the words of the page that the notices of this answer are about.
+priv fn BrowserSession.fence_with_page_quotes(mut b: BrowserSession, text: str) -> str needs { std.sys.Random } fails { BrowserError } {
+    let shown = ""
+    for quote in b.take_page_quotes() {
+        shown.push("$quote\n")
+    }
+    shown.push(text)
+    fence_untrusted_page_text(shown, random_hex_word(4)?)
 }
 
 /// Where to cut a text of which an answer shows at most `max_bytes` from `start` on. The cut comes after a whole line,
@@ -235,20 +315,35 @@ priv fn end_of_shown_lines(text: str, start: u64, max_bytes: u64) -> u64 {
 
 /// A JPEG picture of the visible page, as base64. Refused while the page shows a secret as text.
 pub fn BrowserSession.tool_take_screenshot(mut b: BrowserSession) -> str needs { std.sys.Clock } fails { BrowserError } {
-    b.drain_events()?
-    if !b.vault.is_empty() && b.vault.names_in(b.read_page_now(true)?.text) {
+    b.catch_up_with_page()?
+    if b.shows_secret_as_text()? {
         fail BrowserError { kind: .Refused, message: "No picture was taken. The page shows a secret as plain text" }
     }
     let tab = b.active_tab_index()?
+    b.clear_marks_in_pdfs(tab)?
     let session = b.tabs[tab].frames[0].session.clone()
-    let call = b.queue_page_command(session, "Page.captureScreenshot", r#"{"format":"jpeg","quality":70,"optimizeForSpeed":true}"#)
+    let noted = b.call_page_agent(tab, 0, "turbotab.notePicture()")? ?? "{}"
+    let clip = try {
+        match std.json.Cursor.new(noted).opt_field("clip")? {
+            .Some(part) => ",\"clip\":${std.bytes.to_str(part.raw()?)?}",
+            .None => "",
+        }
+    } catch {
+        _ => fail unreadable_reply_error()
+    }
+    let call = b.queue_page_command(session, "Page.captureScreenshot", "{\"format\":\"jpeg\",\"quality\":70,\"optimizeForSpeed\":true$clip}")
     let body = b.await_reply(call)?
     std.json.Cursor.new(body).str_or("data", "") ?? ""
 }
 
+/// Whether the active tab shows a secret as text, which a picture or a saved file would give away.
+pub fn BrowserSession.shows_secret_as_text(mut b: BrowserSession) -> bool needs { std.sys.Clock } fails { BrowserError } {
+    !b.vault.is_empty() && b.vault.names_in(b.read_page_now(true)?.text)
+}
+
 /// Lists tabs after an optional switch to, or close of, the tab with that number.
 pub fn BrowserSession.tool_manage_tabs(mut b: BrowserSession, switch_to: u64, close: u64) -> str needs { std.sys.Clock, std.sys.Random } fails { BrowserError } {
-    b.drain_events()?
+    b.catch_up_with_page()?
     let _ = b.active_tab_index()?
     let browser = CdpSessionId { raw: "" }
     for number in [switch_to, close] {
@@ -264,7 +359,7 @@ pub fn BrowserSession.tool_manage_tabs(mut b: BrowserSession, switch_to: u64, cl
         }
     }
     if close != 0 {
-        b.tabs.retain { t => t.number != close }
+        b.forget_tab(close)
         if b.tabs.is_empty() {
             let call = b.queue_page_command(browser, "Target.createTarget", r#"{"url":"about:blank"}"#)
             let _ = b.await_reply(call)?
@@ -296,7 +391,7 @@ priv fn BrowserSession.answer_with_page(mut b: BrowserSession, view: PageView, r
     if part is .Everything {
         // The model asked to see the page again.
     } else if seen.is_empty() {
-        if b.tabs[tab].url_of_page_before != view.url {
+        if b.tabs[tab].url_of_page_before != view.url && !view.is_pdf {
             text = leave_out_repeated_lines(part_that_was_shown(b.tabs[tab].text_of_page_before, b.max_answer_bytes), view.text, true)
         }
     } else if part is .Changes {
@@ -313,8 +408,8 @@ priv fn BrowserSession.answer_with_page(mut b: BrowserSession, view: PageView, r
     if b.tabs[tab].http_status >= 400 {
         b.add_notice("The server answered with HTTP ${b.tabs[tab].http_status}.")
     }
-    if b.tabs[tab].media_type == "application/pdf" {
-        b.add_notice(PDF_NOTICE)
+    if view.is_pdf {
+        b.add_notice("This is a PDF.")
     }
     b.format_page_answer(report, view, "${view.title}\n${view.url}\n\n$text")?
 }
@@ -337,14 +432,11 @@ priv fn BrowserSession.format_page_answer(mut b: BrowserSession, report: str, vi
         out.push("TurboTab stopped waiting because ${view.unsettled}.")
     }
     let end = end_of_shown_lines(text, 0, b.max_answer_bytes)
-    let shown = ""
-    for quote in b.take_page_quotes() {
-        shown.push("$quote\n")
-    }
-    shown.push(text[0..end])
-    out.push(fence_untrusted_page_text(shown, random_hex_word(4)?))
+    out.push(b.fence_with_page_quotes(text[0..end])?)
     if end < text.len() {
-        out.push("${text.len() - end} more bytes were cut. Use look with find, or scroll.")
+        // `read` counts from the first line under the title and the address.
+        let from = if end > view.title.len() + view.url.len() + 3 { end - view.title.len() - view.url.len() - 3 } else { 0 }
+        out.push("${text.len() - end} more bytes were cut. Use look with find, or ${if view.is_pdf { "read with from $from" } else { "scroll" }}.")
     }
     if view.screens_above != "0" || view.screens_below != "0" {
         out.push("${view.screens_above} screens above and ${view.screens_below} below.")

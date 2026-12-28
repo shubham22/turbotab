@@ -102,6 +102,7 @@ These are medians of 5 runs. The memory is a median of 4, taken during the three
 - Tools that can send several steps at once did so. Every tool kept its default waits, except in the rows that say otherwise. The "no waits" row is Playwright MCP with its documented settings that turn off waiting and extra output.
 - The local tests ran one tool at a time, in random order.
 - TurboTab ran as a build from shortly before version 0.3.0 here too. We also timed builds from before and after these tests and the final version in turns, on the page with 5,000 rows and on the shop page. Their times differ by less than 5%.
+- Version 0.5.0 has a size of 1.4 MB. We timed it in turns with version 0.4.0 on a Mac, on the same two pages. No median differs by more than 2%.
 - Browser Use 0.13 ran without its extensions and screenshots, which makes it faster.
 - The numbers show how long a tool takes to act and answer, and not how well an agent plans.
 

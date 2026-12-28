@@ -1,7 +1,10 @@
 // A server may need longer than a script. TurboTab waits for it and says so when no answer comes.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { sleep, startScriptedSite, withTurboTab } from './scripted_site.mjs';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { runSingleCommand, sleep, startScriptedSite, withTurboTab } from './scripted_site.mjs';
 
 let site; before(async () => {
   site = await startScriptedSite();
@@ -11,6 +14,7 @@ let site; before(async () => {
   site.pages['/late'] = async (req, res) => { await sleep(17000); res.writeHead(200, { 'content-type': 'text/html' }).end('<!doctype html><h1>Please wait</h1><script>fetch(`/list`).then(r => r.text()).then(t => { document.querySelector(`h1`).textContent = t; })</script>'); };
   site.pages['/list'] = async (req, res) => { await sleep(1000); res.writeHead(200).end('Results'); };
   site.pages['/never'] = () => {};
+  site.pages['/export'] = '<!doctype html><a href="/never" download>Export</a>';
   site.pages['/stuck'] = '<!doctype html><iframe src="/never"></iframe><button onclick="setTimeout(() => { while (true); }, 0)">Hang</button>';
   site.pages['/loop'] = '<!doctype html><h1>Before</h1><iframe src="/never"></iframe><script>while (true);</script>';
   site.pages['/slowlink'] = '<!doctype html><button onclick="setTimeout(() => { location = `/never`; }, 200)">Slow link</button> <button onclick="this.textContent=`Pressed`">Press</button>';
@@ -47,6 +51,13 @@ test('slow servers', { concurrency: true, timeout: 70000 }, async t => {
       await turbotab.call('open', { url: site.url + '/search' }); const lost = await turbotab.call('open', { url: site.url + '/never' }); assert.ok(lost.failed); assert.match(lost.text, /The server has not answered within 40 seconds/);
       const start = performance.now(); assert.match((await turbotab.call('look')).text, /button "Search"/); assert.ok(performance.now() - start < 3000);
       assert.match((await turbotab.call('act', { steps: `open ${site.url}/stuck` })).text, /Hang/);
+    }),
+    t.test('a single command whose file never arrives does not report success', { timeout: 60000 }, async () => {
+      const folder = mkdtempSync(join(tmpdir(), 'turbotab-lost-file-'));
+      try {
+        const lost = await runSingleCommand(['run', site.url + '/export', '--allow-private', '127.0.0.1', '--downloads', folder], 'click "Export"');
+        assert.equal(lost.code, 1, lost.out); assert.match(lost.out, /Still waiting for the site to send 1 file/); assert.match(lost.err, /A file did not arrive before this command ended/);
+      } finally { rmSync(folder, { recursive: true, force: true }); }
     }),
   ]);
 });

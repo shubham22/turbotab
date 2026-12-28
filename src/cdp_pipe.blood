@@ -6,8 +6,19 @@ namespace turbotab
 const MAX_CDP_MESSAGE_BYTES: u64 = 67_108_864
 
 /// Maps Chrome's pipe descriptors 3 and 4 onto the child's stdin and stdout and runs Chrome.
-/// Chrome exits when the pipe closes, even if TurboTab was killed, and then the profile of a single run is deleted.
-const CHROME_PIPE_RELAY: str = r#"p=$1; shift; "$0" "$@" 3<&0 4>&1 0</dev/null 1>/dev/null 2>/dev/null; [ -z "$p" ] || rm -rf -- "$p""#
+/// Chrome exits when the pipe closes, even if TurboTab was killed, and then the first two arguments are deleted. They
+/// name the profile of a single run and the folder for unfinished downloads, and an empty one stands for nothing.
+/// With a download on its way Chrome does not exit, because it wants a person to confirm that. So when there is a folder
+/// for downloads, a second loop looks every 5 seconds whether TurboTab is still there, and ends Chrome if it is not.
+/// Chrome's other processes end a moment later and can still write a file, so a deletion that fails is tried again.
+const CHROME_PIPE_RELAY: str = r#"p=$1 d=$2; shift 2
+exec 3<&0 4>&1 0</dev/null 1>/dev/null 2>/dev/null
+"$0" "$@" & chrome=$!
+exec 3<&- 4>&-
+[ -z "$d" ] || { (while kill -0 $PPID; do sleep 5; done; kill -9 $chrome) & watch=$!; }
+wait $chrome
+[ -z "$d" ] || kill $watch
+for f in "$p" "$d"; do [ -z "$f" ] || for try in 1 2 3; do rm -rf -- "$f" && break; sleep 1; done; done"#
 
 /// How long Chrome gets to write a saved login to its files and end, in nanoseconds.
 const CHROME_QUIT_TIMEOUT_NS: u64 = 5_000_000_000
@@ -49,11 +60,11 @@ pub linear struct CdpPipe {
     priv has_answered: bool
 }
 
-/// Starts Chrome with its debugging pipe attached to this process. `temporary_dir` is deleted
-/// once Chrome has exited. Empty means that nothing is.
-pub fn CdpPipe.launch(program: str, temporary_dir: str, args: Vec<str>, env: Vec<str>) -> CdpPipe needs { std.sys.Process } fails { BrowserError } {
+/// Starts Chrome with its debugging pipe attached to this process. `temporary_dir` and `arrival_folder` are deleted
+/// once Chrome has exited. Empty means that there is none.
+pub fn CdpPipe.launch(program: str, temporary_dir: str, arrival_folder: str, args: Vec<str>, env: Vec<str>) -> CdpPipe needs { std.sys.Process } fails { BrowserError } {
     let cmd = std.sys.command("/bin/sh")
-    cmd.args = ["-c", CHROME_PIPE_RELAY, program.clone(), temporary_dir.clone()]
+    cmd.args = ["-c", CHROME_PIPE_RELAY, program.clone(), temporary_dir.clone(), arrival_folder.clone()]
     for a in args {
         cmd.args.push(a.clone())
     }
@@ -103,9 +114,20 @@ pub fn CdpPipe.flush_commands(mut p: CdpPipe) fails { BrowserError } {
         return
     }
     p.child.write_all(p.outgoing.view_of()) catch {
-        e => fail browser_gone_error(e)
+        std.sys.IoError { kind: std.sys.IoKind.BrokenPipe, .. } => fail p.ended_browser_error(),
+        e => fail browser_gone_error(e),
     }
     p.outgoing.clear()
+}
+
+/// Says that Chrome ended. A program that never answered was most likely no browser, or Chrome could not start.
+priv fn CdpPipe.ended_browser_error(p: CdpPipe) -> BrowserError {
+    if p.has_answered {
+        return BrowserError { kind: .BrowserGone, message: "Chrome closed the debugging pipe" }
+    }
+    // Chrome's sandbox needs user namespaces, which root does not get and Docker blocks by default.
+    let on_linux = if std.os.linux() { ". Chrome also ends when it runs as root, or when a container or the system does not let it build its sandbox. The README of TurboTab says how to allow it" } else { "" }
+    BrowserError { kind: .BrowserGone, message: "The browser ended without answering. Check that its path leads to Chrome or Chromium$on_linux" }
 }
 
 /// Waits up to `timeout_ns` for the next message TurboTab cares about. `.None` means none arrived.
@@ -141,13 +163,8 @@ pub fn CdpPipe.next_message(mut p: CdpPipe, timeout_ns: u64) -> Option<CdpMessag
             std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. } => return .None,
             e => fail browser_gone_error(e),
         }
-        if got == 0 && !p.has_answered {
-            // Chrome's sandbox needs user namespaces, which root does not get and Docker blocks by default.
-            let on_linux = if std.os.linux() { ". Chrome also ends when it runs as root, or when a container or the system does not let it build its sandbox. The README of TurboTab says how to allow it" } else { "" }
-            fail BrowserError { kind: .BrowserGone, message: "The browser ended without answering. Check that its path leads to Chrome or Chromium$on_linux" }
-        }
         if got == 0 {
-            fail BrowserError { kind: .BrowserGone, message: "Chrome closed the debugging pipe" }
+            fail p.ended_browser_error()
         }
         p.has_answered = true
     }
@@ -198,7 +215,8 @@ priv fn is_used_cdp_event(name: str) -> bool {
     match name {
         "Network.webSocketCreated" | "Network.requestWillBeSent" | "Network.loadingFinished" | "Network.loadingFailed" | "Network.responseReceived" => true,
         "Page.frameNavigated" | "Page.domContentEventFired" | "Page.frameStartedNavigating" | "Page.frameStoppedLoading" | "Page.frameDetached" => true,
-        "Page.javascriptDialogOpening" | "Browser.downloadWillBegin" | "Inspector.targetCrashed" => true,
+        "Page.javascriptDialogOpening" | "Page.fileChooserOpened" | "Inspector.targetCrashed" => true,
+        "Browser.downloadWillBegin" | "Browser.downloadProgress" => true,
         "Target.attachedToTarget" | "Target.detachedFromTarget" => true,
         _ => false,
     }

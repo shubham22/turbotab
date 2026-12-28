@@ -2,7 +2,7 @@
 namespace turbotab
 
 /// Released version, also reported to MCP clients.
-pub const TURBOTAB_VERSION: str = "0.4.0"
+pub const TURBOTAB_VERSION: str = "0.5.0"
 
 /// Help text for the command line.
 pub const TURBOTAB_USAGE: str = r#"TurboTab is a browser for AI agents.
@@ -20,10 +20,15 @@ pub const TURBOTAB_USAGE: str = r#"TurboTab is a browser for AI agents.
   --allow-private HOST   reach this private address, such as localhost, repeatable
   --profile DIR          use the login that turbotab login saved in the folder DIR
   --secret NAME@HOST     let the agent type $NAME into pages on HOST without seeing it
+  --downloads DIR        save the files that pages offer in the folder DIR, they are blocked without it
+  --uploads DIR@HOST     let the agent upload files from the folder DIR to pages on HOST, repeatable
   --no-answer-limit      send long pages whole instead of 14 KB per answer
   --browser PATH         Chrome or Chromium to run, also TURBOTAB_BROWSER
   --show                 show the browser window
 "#
+
+/// Every option that is followed by a value.
+const OPTIONS_WITH_VALUE: str = "--only|--allow-private|--profile|--secret|--downloads|--uploads|--browser"
 
 /// A parsed command line.
 pub struct TurboTabCommand {
@@ -34,6 +39,10 @@ pub struct TurboTabCommand {
     priv private_hosts: Vec<str>
     /// Names of environment variables with their hosts, as `NAME@host`.
     priv secrets: Vec<str>
+    /// The folder for downloads as it was typed. Empty means that they are blocked.
+    priv downloads_folder: str
+    /// Folders with their hosts, as `DIR@host`.
+    priv upload_folders: Vec<str>
     priv browser_path: str
     priv show_window: bool
     priv login_folder: str
@@ -42,7 +51,7 @@ pub struct TurboTabCommand {
 
 /// Reads the command line. The error is a sentence for the person who typed it.
 pub fn parse_turbotab_command(args: Vec<str>) -> TurboTabCommand fails { BrowserError } {
-    let c = TurboTabCommand { action: "", url: "", only_hosts: [], private_hosts: [], secrets: [], browser_path: "", show_window: false, login_folder: "", no_answer_limit: false }
+    let c = TurboTabCommand { action: "", url: "", only_hosts: [], private_hosts: [], secrets: [], downloads_folder: "", upload_folders: [], browser_path: "", show_window: false, login_folder: "", no_answer_limit: false }
     let i: u64 = 0
     while i < args.len() {
         let arg = args[i].clone()
@@ -76,7 +85,7 @@ pub fn parse_turbotab_command(args: Vec<str>) -> TurboTabCommand fails { Browser
         // `--only=HOST` means the same as `--only HOST`.
         let equals = arg.find("=") ?? arg.len()
         let option: str = arg[0..equals].clone()
-        if option != "--only" && option != "--allow-private" && option != "--browser" && option != "--secret" && option != "--profile" {
+        if !OPTIONS_WITH_VALUE.split("|").contains(option) {
             fail unreadable_command("Unknown option $arg")
         }
         let value = ""
@@ -94,6 +103,14 @@ pub fn parse_turbotab_command(args: Vec<str>) -> TurboTabCommand fails { Browser
             "--allow-private" => c.private_hosts.push(checked_host(value)?),
             "--browser" => c.browser_path = value,
             "--profile" => c.login_folder = value,
+            "--downloads" => c.downloads_folder = value,
+            "--uploads" => {
+                let Option.Some((folder, host)) = split_upload_option(value) else { fail unreadable_command("Write an upload folder as DIR@HOST") }
+                if !is_one_site_pattern(checked_host(host)?) {
+                    fail unreadable_command("--uploads to $host is too wide. Name one host, or write *.example.com for all hosts under a name")
+                }
+                c.upload_folders.push("$folder@${host.ascii_lower_str()}")
+            },
             _ => {
                 let at = value.find("@") ?? 0
                 if at == 0 {
@@ -111,6 +128,9 @@ pub fn parse_turbotab_command(args: Vec<str>) -> TurboTabCommand fails { Browser
     if c.action == "login" && c.login_folder.is_empty() {
         fail unreadable_command("login needs --profile DIR, the folder to keep the login in")
     }
+    if c.action == "login" && (!c.downloads_folder.is_empty() || !c.upload_folders.is_empty()) {
+        fail unreadable_command("login takes no --downloads and no --uploads. They belong to the runs of the agent")
+    }
     let takes_no_url = c.action == "mcp" || c.action == "doctor" || c.action == "version"
     if takes_no_url && !c.url.is_empty() {
         fail unreadable_command("${c.action} takes no argument, but got ${c.url}")
@@ -120,7 +140,7 @@ pub fn parse_turbotab_command(args: Vec<str>) -> TurboTabCommand fails { Browser
 
 /// Starts the browser that this command asks for.
 pub fn TurboTabCommand.start_browser(c: TurboTabCommand) -> BrowserSession needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { BrowserError } {
-    let b = BrowserSession.start(c.launch_options(), c.secret_vault()?)?
+    let b = BrowserSession.start(c.launch_options(), c.file_folders()?, c.secret_vault()?)?
     if c.no_answer_limit { b.max_answer_bytes = NO_ANSWER_LIMIT_BYTES }
     b
 }
@@ -134,6 +154,11 @@ pub fn TurboTabCommand.launch_options(c: TurboTabCommand) -> ChromeLaunchOptions
         is_sign_in: c.action == "login",
         reach: NetworkReachPolicy { only_hosts: c.only_hosts.clone(), private_hosts: c.private_hosts.clone() },
     }
+}
+
+/// Finds the folders for downloads and uploads, and makes the one for downloads if it is missing.
+pub fn TurboTabCommand.file_folders(c: TurboTabCommand) -> FileFolders needs { std.sys.Env, std.sys.Fs } fails { BrowserError } {
+    FileFolders.prepare(c.downloads_folder, c.upload_folders, c.login_folder)?
 }
 
 /// Loads the values of the named secrets from the environment.
@@ -163,13 +188,16 @@ priv fn checked_host(host: str) -> str fails { BrowserError } {
     if !is_valid_host_pattern(host) {
         fail unreadable_command("${short_quote(host)} is not a host name. Leave out https:// and paths")
     }
+    if has_port(host) {
+        fail unreadable_command("${short_quote(host)} names a port. Leave it out, because an option for a host holds for all of its ports")
+    }
     host.ascii_lower_str()
 }
 
 test "options and arguments are read in any order" {
     let c = parse_turbotab_command(["--only", "Shop.example", "look", "https://shop.example", "--show"])?
     assert c.action == "look" && c.url == "https://shop.example" && c.show_window && c.only_hosts == ["shop.example"]
-    for bad in ["look", "mcp --only", "mcp --only=", "mcp --only --show", "mcp --only https://a.com", "mcp --nope", "mcp --no-answer-limit=1", "look -x", "mcp --show=1", "mcp --secret NAME", "mcp --secret @a.com", "mcp extra", "doctor extra", "login https://a.com", "login --profile /p"] {
+    for bad in ["look", "mcp --only", "mcp --only=", "mcp --only --show", "mcp --only https://a.com", "mcp --nope", "mcp --no-answer-limit=1", "look -x", "mcp --show=1", "mcp --secret NAME", "mcp --secret @a.com", "mcp extra", "doctor extra", "login https://a.com", "login --profile /p", "login https://a.com --profile /p --downloads /d", "mcp --uploads /d", "mcp --uploads /d@", "mcp --uploads @a.com", "mcp --uploads /d@*.com", "mcp --uploads /d@https://a.com"] {
         assert (try parse_turbotab_command(bad.split(" "))) is .Err(_)
     }
 }
@@ -177,6 +205,8 @@ test "options and arguments are read in any order" {
 test "an option takes its value after a space or an equals sign" {
     let c = parse_turbotab_command(["mcp", "--only=Shop.example", "--browser=/a=b", "--secret=KEY@shop.example"])?
     assert c.only_hosts == ["shop.example"] && c.browser_path == "/a=b" && c.secrets == ["KEY@shop.example"]
+    let files = parse_turbotab_command(["mcp", "--downloads", "/in", "--uploads=/me@home/out@*.Shop.example", "--uploads", "/b@a.example"])?
+    assert files.downloads_folder == "/in" && files.upload_folders == ["/me@home/out@*.shop.example", "/b@a.example"]
 }
 
 test "help and version work after any command" {

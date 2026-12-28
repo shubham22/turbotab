@@ -16,6 +16,12 @@ const NO_SUCH_CONTROL: str = " matches no control on this page"
 /// How the page script ends its report about a name that fits several controls.
 const SEVERAL_CONTROLS: str = " places. Use a number"
 
+/// The same for plain texts, which have no numbers.
+const SEVERAL_TEXTS: str = " places. Add a text that stands beside it, as in \"7 | Rope coil\""
+
+/// How long one part of a `wait` step takes, in nanoseconds. TurboTab looks after downloads between two parts.
+const WAIT_PART_NS: u64 = 1_000_000_000
+
 /// How long a disabled control may take to become usable after an earlier step, in nanoseconds.
 const DISABLED_CONTROL_WAIT_NS: u64 = 1_500_000_000
 
@@ -31,6 +37,12 @@ const FRAME_POINTER_WAIT_NS: u64 = 2_000_000_000
 /// How long a page may take to feel a hovering pointer, in nanoseconds.
 const HOVER_POINTER_WAIT_NS: u64 = 500_000_000
 
+/// How many moves lead from one end of a drag to the other. Pages take a single jump for a click that slipped.
+const DRAG_MOVES: u64 = 10
+
+/// How long the pointer rests before a drag lets go, in nanoseconds. Some lists look only every 50 ms where it is.
+const DRAG_REST_NS: u64 = 60_000_000
+
 /// What happened to a list of steps.
 pub struct StepsOutcome {
     pub done: u64
@@ -44,7 +56,7 @@ pub struct StepsOutcome {
 }
 
 /// Runs the steps in order. A failed step ends the run, and the outcome says which one it was.
-pub fn BrowserSession.run_page_steps(mut b: BrowserSession, steps: Vec<PageStep>) -> StepsOutcome needs { std.sys.Clock } fails { BrowserError } {
+pub fn BrowserSession.run_page_steps(mut b: BrowserSession, steps: Vec<PageStep>) -> StepsOutcome needs { std.sys.Clock, std.sys.Fs } fails { BrowserError } {
     let done: u64 = 0
     let patient = false
     b.step_page_words = ""
@@ -54,11 +66,18 @@ pub fn BrowserSession.run_page_steps(mut b: BrowserSession, steps: Vec<PageStep>
                 BrowserError { kind: .TimedOut, message } => fail BrowserError { kind: .TimedOut, message: "$message. Step $done of ${steps.len()} was the last one that ran" },
                 e => fail e,
             }
+            let _ = b.leave_unused_tab()?
+            let problem = b.unused_picker_problem(steps[done - 1])
+            if !problem.is_empty() {
+                return StepsOutcome { done: done - 1, total: steps.len(), failure: problem, ambiguous_name: "", patient: false }
+            }
         }
+        b.tend_downloads()?
+        b.await_room_for_download()?
         b.action_started_at = std.sys.Clock.now()
         try { b.run_page_step(step, done > 0)? } catch {
             BrowserError { kind, message } if kind is .StepFailed | .Refused | .Protocol => {
-                let ambiguous_name = if message.ends_with(SEVERAL_CONTROLS) { control_name_in(step) } else { "" }
+                let ambiguous_name = if message.ends_with(SEVERAL_CONTROLS) { control_names_in(step).find({ name => message.starts_with(short_quote(name)) }) ?? "" } else { "" }
                 return StepsOutcome { done, total: steps.len(), failure: message.clone(), ambiguous_name, patient: false }
             },
             // The page may have received the step, so a model must not simply send it again.
@@ -71,30 +90,40 @@ pub fn BrowserSession.run_page_steps(mut b: BrowserSession, steps: Vec<PageStep>
     StepsOutcome { done, total: steps.len(), failure: "", ambiguous_name: "", patient }
 }
 
-/// The name of the control that a step acts on. Empty when the step has none or uses a number.
-priv fn control_name_in(step: PageStep) -> str {
+/// The names in a step that stand for controls. A control with a number has none.
+priv fn control_names_in(step: PageStep) -> Vec<str> {
     match step {
-        .Click { target: .Name(name) } | .Hover { target: .Name(name) } | .TypeText { target: .Name(name), .. } | .TypeSecret { target: .Name(name), .. } | .SelectOption { target: .Name(name), .. } | .ScrollToControl { target: .Name(name) } => name.clone(),
-        _ => "",
+        .Click { target: .Control(.Name(name)) } | .DoubleClick { target: .Control(.Name(name)) } | .Hover { target: .Control(.Name(name)) } => [name.clone()],
+        .Drag { from: .Control(.Name(name)), to: .Control(.Name(other)) } => [name.clone(), other.clone()],
+        .Drag { from: .Control(.Name(name)), .. } | .Drag { to: .Control(.Name(name)), .. } => [name.clone()],
+        .TypeText { target: .Name(name), .. } | .TypeSecret { target: .Name(name), .. } | .SelectOption { target: .Name(name), .. } | .UploadFiles { target: .Name(name), .. } | .ScrollToControl { target: .Name(name) } => [name.clone()],
+        _ => [],
     }
 }
 
-priv fn BrowserSession.run_page_step(mut b: BrowserSession, step: PageStep, may_appear: bool) needs { std.sys.Clock } fails { BrowserError } {
+priv fn BrowserSession.run_page_step(mut b: BrowserSession, step: PageStep, may_appear: bool) needs { std.sys.Clock, std.sys.Fs } fails { BrowserError } {
     let tab = b.active_tab_index()?
     match step {
         .Click { target } => {
-            let spot = b.point_at_control(tab, target, may_appear)?
-            b.send_mouse_click(tab, spot)?
+            let spot = b.point_at_mouse_target(tab, target, "turbotab.locate", may_appear)?
+            b.send_mouse_clicks(tab, spot, 1)?
+        },
+        .DoubleClick { target } => {
+            let spot = b.point_at_mouse_target(tab, target, "turbotab.locate", may_appear)?
+            b.send_mouse_clicks(tab, spot, 2)?
         },
         .Hover { target } => {
-            let spot = b.point_at_control(tab, target, may_appear)?
+            let spot = b.point_at_mouse_target(tab, target, "turbotab.locate", may_appear)?
             let _ = b.move_mouse_until_felt(tab, spot.frame, spot, HOVER_POINTER_WAIT_NS)?
         },
+        .Drag { from, to } => b.drag_with_mouse(tab, from, to, may_appear)?,
         .TypeText { target, text } => b.fill_field(tab, target, text, may_appear)?,
         .TypeSecret { target, name } => b.fill_secret(tab, target, name, may_appear)?,
         .SelectOption { target, option } => {
             let _ = b.call_on_control(tab, target, "turbotab.setValue", ",${json_string_literal(option)}", may_appear)?
         },
+        .UploadFiles { target, files } => b.upload_files(tab, target, files, may_appear)?,
+        .SaveShownFile => b.save_shown_file(tab)?,
         .PressKey { key } => {
             let press = parse_key_press(key)?
             let _ = b.call_page_agent(tab, 0, "turbotab.armKeys()")?
@@ -110,6 +139,9 @@ priv fn BrowserSession.run_page_step(mut b: BrowserSession, step: PageStep, may_
             if reply is .Some(json) && (std.json.Cursor.new(json).bool_or("alien", false) ?? false) {
                 reply = b.scroll_frame_in_middle(tab, place)?
             }
+            if reply is .Some(json) && json.contains("\"wheel\"") {
+                return b.turn_mouse_wheel(tab, json)?
+            }
             b.check_control_reply(reply, "The page")?
         },
         .ScrollToControl { target } => {
@@ -120,7 +152,8 @@ priv fn BrowserSession.run_page_step(mut b: BrowserSession, step: PageStep, may_
             let end = std.sys.Clock.now() + ms * 1_000_000
             let now = std.sys.Clock.now()
             while now < end {
-                let _ = b.handle_next_message(end - now)?
+                b.handle_messages_for(if end - now > WAIT_PART_NS { WAIT_PART_NS } else { end - now })?
+                b.tend_downloads()?
                 now = std.sys.Clock.now()
             }
         },
@@ -128,6 +161,19 @@ priv fn BrowserSession.run_page_step(mut b: BrowserSession, step: PageStep, may_
         .MoveInHistory { way } => b.move_in_history(tab, way)?,
         .AnswerDialogs { accept } => b.accept_dialogs = accept,
     }
+}
+
+/// Turns the mouse wheel at the place and by the distance that the page script gave.
+priv fn BrowserSession.turn_mouse_wheel(mut b: BrowserSession, tab: u64, json: str) needs { std.sys.Clock } fails { BrowserError } {
+    let session = b.tabs[tab].frames[0].session.clone()
+    let turn = try {
+        let reply = std.json.Cursor.new(json)
+        "{\"type\":\"mouseWheel\",\"deltaX\":0,\"deltaY\":${reply.field("wheel")?.as_f64()?},\"x\":${reply.field("x")?.as_f64()?},\"y\":${reply.field("y")?.as_f64()?}}"
+    } catch {
+        _ => fail unreadable_reply_error()
+    }
+    let call = b.queue_page_command(session, "Input.dispatchMouseEvent", turn)
+    let _ = b.await_reply(call)?
 }
 
 /// Scrolls the cross-origin frame that fills the middle of a page which cannot scroll itself.
@@ -153,16 +199,33 @@ priv struct ControlSpot {
     down: f64
     /// The frame whose document holds the control.
     frame: u64
+    /// Whether the page was scrolled to bring this spot into view.
+    has_scrolled: bool
+}
+
+/// Finds where a step of the mouse goes in the main frame's window. `locate` is the page script that finds a control.
+priv fn BrowserSession.point_at_mouse_target(mut b: BrowserSession, tab: u64, target: MouseTarget, locate: str, may_appear: bool) -> ControlSpot needs { std.sys.Clock } fails { BrowserError } {
+    match target {
+        .Control(control) => b.point_at_control(tab, control, locate, may_appear)?,
+        .Place { x, y } => {
+            b.tabs[tab].note_acted_frame(0)
+            let reply = b.call_page_agent(tab, 0, "turbotab.locatePlace($x,$y)")?
+            b.check_control_reply(reply, "The place $x,$y")?
+            parse_spot(reply ?? "", 0)?
+        },
+    }
 }
 
 /// Finds where to click a control in the main frame's window and scrolls it into view.
-priv fn BrowserSession.point_at_control(mut b: BrowserSession, tab: u64, target: StepTarget, may_appear: bool) -> ControlSpot needs { std.sys.Clock } fails { BrowserError } {
-    let (json, frame) = b.call_on_control(tab, target, "turbotab.locate", "", may_appear)?
+pub fn BrowserSession.point_at_control(mut b: BrowserSession, tab: u64, target: StepTarget, locate: str, may_appear: bool) -> ControlSpot needs { std.sys.Clock } fails { BrowserError } {
+    let (json, frame) = b.call_on_control(tab, target, locate, "", may_appear)?
     let framed = std.json.Cursor.new(json).bool_or("framed", false) ?? false
     let at = frame
     let place = json
+    let has_scrolled = false
     while at != 0 {
         let from = parse_spot(place, frame)?
+        has_scrolled = has_scrolled || from.has_scrolled
         let script = "turbotab.framePoint(this,${from.x},${from.y},${from.across},${from.down})"
         let .Some(outer) = b.ask_about_frame(tab, at, script)? else {
             fail BrowserError { kind: .StepFailed, message: "The frame around this control is gone. Look again" }
@@ -175,6 +238,7 @@ priv fn BrowserSession.point_at_control(mut b: BrowserSession, tab: u64, target:
         at = b.tabs[tab].frames[at].parent
     }
     let spot = parse_spot(place, frame)?
+    spot.has_scrolled = spot.has_scrolled || has_scrolled
     // The document around a frame can cover it or draw it turned. Only the frame itself can tell where the pointer is.
     if frame != 0 || framed {
         b.reach_frame_with_pointer(tab, frame, spot)?
@@ -182,10 +246,27 @@ priv fn BrowserSession.point_at_control(mut b: BrowserSession, tab: u64, target:
     spot
 }
 
+/// Where a spot in a frame lies in the main frame's window right now. `.None` when it is covered or not on the screen, or
+/// when a press there would take the focus from an element of the page.
+pub fn BrowserSession.free_spot_in_window(mut b: BrowserSession, tab: u64, frame: u64, spot: str) -> Option<ControlSpot> needs { std.sys.Clock } fails { BrowserError } {
+    let at = frame
+    let place = spot.clone()
+    while at != 0 {
+        let from = parse_spot(place, frame)?
+        let .Some(outer) = b.ask_about_frame(tab, at, "turbotab.framePoint(this,${from.x},${from.y},${from.across},${from.down},true)")? else { return .None }
+        if tab >= b.tabs.len() || at >= b.tabs[tab].frames.len() || !(std.json.Cursor.new(outer).str_or("error", "") ?? "").is_empty() {
+            return .None
+        }
+        place = outer
+        at = b.tabs[tab].frames[at].parent
+    }
+    .Some(parse_spot(place, frame)?)
+}
+
 priv fn parse_spot(json: str, frame: u64) -> ControlSpot fails { BrowserError } {
     try {
         let reply = std.json.Cursor.new(json)
-        ControlSpot { x: reply.field("x")?.as_f64()?, y: reply.field("y")?.as_f64()?, across: reply.field("across")?.as_f64()?, down: reply.field("down")?.as_f64()?, frame }
+        ControlSpot { x: reply.field("x")?.as_f64()?, y: reply.field("y")?.as_f64()?, across: reply.field("across")?.as_f64()?, down: reply.field("down")?.as_f64()?, frame, has_scrolled: reply.bool_or("moved", false)? }
     } catch {
         _ => fail unreadable_reply_error()
     }
@@ -223,7 +304,8 @@ priv fn BrowserSession.move_mouse(mut b: BrowserSession, tab: u64, spot: Control
 /// Calls a page script on a control and returns its reply and the frame that owns the control.
 /// A control named by text may still be on its way after an earlier step, so it is retried.
 priv fn BrowserSession.call_on_control(mut b: BrowserSession, tab: u64, target: StepTarget, script: str, more: str, may_appear: bool) -> (str, u64) needs { std.sys.Clock } fails { BrowserError } {
-    let started = std.sys.Clock.now()
+    // A drag looks for two controls, and both have their time from the start of the step.
+    let started = b.action_started_at
     loop {
         let problem = ""
         match target {
@@ -239,7 +321,7 @@ priv fn BrowserSession.call_on_control(mut b: BrowserSession, tab: u64, target: 
             .Name(name) => {
                 // The main document comes first, then the frames. Plain text with that name is the second choice.
                 let quoted = json_string_literal(name)
-                let any_text = script == "turbotab.locate" && (!may_appear || std.sys.Clock.now() > started + CONTROL_FIRST_NS)
+                let any_text = script.starts_with("turbotab.locate") && (!may_appear || std.sys.Clock.now() > started + CONTROL_FIRST_NS)
                 let passes: Vec<bool> = [false]
                 if any_text {
                     passes.push(true)
@@ -257,7 +339,7 @@ priv fn BrowserSession.call_on_control(mut b: BrowserSession, tab: u64, target: 
                     }
                     let (places, owner) = b.count_in_child_frames(tab, "turbotab.countMatches($quoted,$text_too)")?
                     if places > 1 {
-                        problem = "${short_quote(name)} matches $places$SEVERAL_CONTROLS"
+                        problem = "${short_quote(name)} matches $places${if text_too { SEVERAL_TEXTS } else { SEVERAL_CONTROLS }}"
                         break
                     }
                     if places == 1 {
@@ -280,7 +362,7 @@ priv fn BrowserSession.call_on_control(mut b: BrowserSession, tab: u64, target: 
     }
 }
 
-/// Adds up how many controls a page script counts in all cross-origin frames, and names the last frame that has one.
+/// Adds up how many controls a page script counts in all cross-origin frames that a person can see, and names the last frame that has one.
 priv fn BrowserSession.count_in_child_frames(mut b: BrowserSession, tab: u64, script: str) -> (u64, u64) needs { std.sys.Clock } fails { BrowserError } {
     b.discover_child_frames(tab)?
     let places: u64 = 0
@@ -289,7 +371,7 @@ priv fn BrowserSession.count_in_child_frames(mut b: BrowserSession, tab: u64, sc
     while tab < b.tabs.len() && frame < b.tabs[tab].frames.len() {
         if b.call_page_agent(tab, frame, script)? is .Some(json) {
             let count = std.json.Cursor.new(json).u64_or("count", 0) ?? 0
-            if count > 0 {
+            if count > 0 && b.is_frame_shown(tab, frame)? {
                 places += count
                 owner = frame
             }
@@ -317,25 +399,83 @@ priv fn BrowserSession.is_frame_shown(mut b: BrowserSession, tab: u64, frame: u6
 
 /// Fails when the page script reported a problem. Words of the page that explain it are kept apart,
 /// because the message itself is shown as TurboTab's own words.
-priv fn BrowserSession.check_control_reply(mut b: BrowserSession, reply: Option<str>, what: str) fails { BrowserError } {
+pub fn BrowserSession.check_control_reply(mut b: BrowserSession, reply: Option<str>, what: str) fails { BrowserError } {
     let .Some(json) = reply else {
         fail BrowserError { kind: .StepFailed, message: "The page was replaced by a new one. Look again" }
     }
     let error = std.json.Cursor.new(json).str_or("error", "") ?? ""
     b.step_page_words = std.json.Cursor.new(json).str_or("words", "") ?? ""
     if !error.is_empty() {
-        fail BrowserError { kind: .StepFailed, message: "$what $error" }
+        fail BrowserError { kind: .StepFailed, message: "$what ${if b.upload_folders.is_empty() { error.replace("Use the upload step", NO_UPLOAD_FOLDER) } else { error }}" }
     }
 }
 
-/// Move, press and release leave in one write, so a click costs one round trip.
-priv fn BrowserSession.send_mouse_click(mut b: BrowserSession, tab: u64, spot: ControlSpot) needs { std.sys.Clock } fails { BrowserError } {
+/// Clicks once or twice. Move, press and release leave in one write, so a click costs one round trip.
+pub fn BrowserSession.send_mouse_clicks(mut b: BrowserSession, tab: u64, spot: ControlSpot, clicks: u64) needs { std.sys.Clock } fails { BrowserError } {
     let session = b.tabs[tab].frames[0].session.clone()
-    let at = "\"x\":${spot.x},\"y\":${spot.y}"
-    let _ = b.queue_page_command(session, "Input.dispatchMouseEvent", "{\"type\":\"mouseMoved\",$at}")
-    let _ = b.queue_page_command(session, "Input.dispatchMouseEvent", "{\"type\":\"mousePressed\",\"button\":\"left\",\"buttons\":1,\"clickCount\":1,$at}")
-    let last = b.queue_page_command(session, "Input.dispatchMouseEvent", "{\"type\":\"mouseReleased\",\"button\":\"left\",\"buttons\":0,\"clickCount\":1,$at}")
+    let last = b.queue_page_command(session, "Input.dispatchMouseEvent", "{\"type\":\"mouseMoved\",\"x\":${spot.x},\"y\":${spot.y}}")
+    for click in 1..clicks + 1 {
+        let _ = b.queue_page_command(session, "Input.dispatchMouseEvent", mouse_button_event("mousePressed", 1, spot, click))
+        last = b.queue_page_command(session, "Input.dispatchMouseEvent", mouse_button_event("mouseReleased", 0, spot, click))
+    }
     let _ = b.await_reply(last)?
+}
+
+/// An event of the left mouse button for Chrome. `held` is 1 while the button is down, and `click` counts the clicks.
+priv fn mouse_button_event(kind: str, held: u64, spot: ControlSpot, click: u64) -> str {
+    "{\"type\":\"$kind\",\"button\":\"left\",\"buttons\":$held,\"clickCount\":$click,\"x\":${spot.x},\"y\":${spot.y}}"
+}
+
+/// Drags from one control or place to another in the same frame, because a drag into another frame could hand the words
+/// of one site to another.
+priv fn BrowserSession.drag_with_mouse(mut b: BrowserSession, tab: u64, from: MouseTarget, to: MouseTarget, may_appear: bool) needs { std.sys.Clock } fails { BrowserError } {
+    let _ = b.point_at_mouse_target(tab, to, "turbotab.locate", may_appear)?
+    let _ = b.point_at_mouse_target(tab, from, "turbotab.locateNearby", may_appear)?
+    // Bringing one end into view can push the other one out. Both are there once the last look did not scroll.
+    let end = b.point_at_mouse_target(tab, to, "turbotab.locateNearby", false)?
+    let start = b.point_at_mouse_target(tab, from, "turbotab.locateNearby", false)?
+    if start.frame != end.frame {
+        fail BrowserError { kind: .StepFailed, message: "The two ends of the drag are in different frames" }
+    }
+    if start.has_scrolled {
+        fail BrowserError { kind: .StepFailed, message: "The two ends of the drag do not fit on the screen together" }
+    }
+    let session = b.tabs[tab].frames[0].session.clone()
+    b.move_mouse(tab, start)?
+    try {
+        let press = b.queue_page_command(session, "Input.dispatchMouseEvent", mouse_button_event("mousePressed", 1, start, 1))
+        let _ = b.await_reply(press)?
+        for step in 1..DRAG_MOVES + 1 {
+            let part = step.to_f64() / DRAG_MOVES.to_f64()
+            let at = start
+            at.x += (end.x - start.x) * part
+            at.y += (end.y - start.y) * part
+            let move_on = b.queue_page_command(session, "Input.dispatchMouseEvent", mouse_button_event("mouseMoved", 1, at, 0))
+            let _ = b.await_reply(move_on)?
+        }
+        b.handle_messages_for(DRAG_REST_NS)?
+        // Chrome 152 and 159 crash when a release comes while they still look for what lies under this move in a cross-origin frame.
+        let last_move = b.queue_page_command(session, "Input.dispatchMouseEvent", mouse_button_event("mouseMoved", 1, end, 0))
+        let _ = b.await_reply(last_move)?
+    } catch {
+        e => {
+            // A button that stays pressed would turn the next click into another drag.
+            let _ = b.queue_page_command(session, "Input.dispatchMouseEvent", mouse_button_event("mouseReleased", 0, start, 1))
+            fail e
+        },
+    }
+    let release = b.queue_page_command(session, "Input.dispatchMouseEvent", mouse_button_event("mouseReleased", 0, end, 1))
+    let _ = b.await_reply(release)?
+}
+
+/// Keeps handling Chrome's messages for `ns` nanoseconds.
+pub fn BrowserSession.handle_messages_for(mut b: BrowserSession, ns: u64) needs { std.sys.Clock } fails { BrowserError } {
+    let end = std.sys.Clock.now() + ns
+    let now = std.sys.Clock.now()
+    while now < end {
+        let _ = b.handle_next_message(end - now)?
+        now = std.sys.Clock.now()
+    }
 }
 
 /// Replaces a field's content with key presses, or at once in fields with a picker.
@@ -343,8 +483,8 @@ priv fn BrowserSession.fill_field(mut b: BrowserSession, tab: u64, target: StepT
     let (json, frame) = b.call_on_control(tab, target, "turbotab.focusField", "", may_appear)?
     let mode = std.json.Cursor.new(json).str_or("mode", "") ?? ""
     if mode == "click" {
-        let spot = b.point_at_control(tab, target, false)?
-        b.send_mouse_click(tab, spot)?
+        let spot = b.point_at_control(tab, target, "turbotab.locate", false)?
+        b.send_mouse_clicks(tab, spot, 1)?
         json = b.call_on_control(tab, target, "turbotab.focusField", ",true", false)?.0
         mode = std.json.Cursor.new(json).str_or("mode", "") ?? ""
         if mode == "click" {
@@ -419,12 +559,13 @@ priv fn BrowserSession.move_in_history(mut b: BrowserSession, tab: u64, way: str
     let entry = try {
         let history = std.json.Cursor.new(body)
         let now = history.field("currentIndex")?.as_i64()?
-        let index = if way == "back" { now - 1 } else { now + 1 }
         let found: Option<u64> = .None
         let position: i64 = 0
         let entries = history.field("entries")?
         while entries.next_elem()? is .Some(e) {
-            if position == index {
+            let is_on_the_way = if way == "back" { position < now } else { position > now && found is .None }
+            // A tab starts with an empty page and goes through one when Chrome holds a question. Nobody wants to go back there.
+            if is_on_the_way && e.str_or("url", "")? != "about:blank" {
                 found = .Some(e.field("id")?.as_u64()?)
             }
             position += 1
